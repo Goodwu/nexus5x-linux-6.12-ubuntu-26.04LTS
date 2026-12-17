@@ -1,0 +1,48 @@
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index d4f6139..bdbdf46 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -706,15 +706,17 @@ static int dwc3_qcom_bullhead_usb2_mux_init(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct resource *res;
+ 	void __iomem *mux;
+-	u32 value;
++	u32 before, write_value, after;
+ 
+ 	if (!of_machine_is_compatible("lg,bullhead") ||
+ 	    !of_device_is_compatible(dev->of_node, "qcom,msm8994-dwc3"))
+ 		return 0;
+ 
+ 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "tcsr");
+-	if (!res)
++	if (!res) {
++		dev_info(dev, "TCSR USB2 mux skipped: named tcsr resource missing\n");
+ 		return 0;
++	}
+ 
+ 	if (resource_size(res) != sizeof(u32))
+ 		return dev_err_probe(dev, -EINVAL,
+@@ -725,12 +727,18 @@ static int dwc3_qcom_bullhead_usb2_mux_init(struct platform_device *pdev)
+ 		return dev_err_probe(dev, PTR_ERR(mux),
+ 				     "failed to map TCSR USB2 mux resource\n");
+ 
+-	value = readl(mux);
+-	writel(value | BIT(0), mux);
+-	value = readl(mux);
+-	if (!(value & BIT(0)))
++	before = readl(mux);
++	write_value = before | BIT(0);
++	writel(write_value, mux);
++	after = readl(mux);
++	if (!(after & BIT(0)))
+ 		return dev_err_probe(dev, -EIO,
+-				     "TCSR USB2 mux readback did not select DWC3\n");
++				     "TCSR USB2 mux readback failed: pre=%08x write=%08x post=%08x\n",
++				     before, write_value, after);
++
++	dev_info(dev,
++		 "TCSR USB2 mux write/readback succeeded: pre=%08x write=%08x post=%08x\n",
++		 before, write_value, after);
+ 
+ 	return 0;
+ }

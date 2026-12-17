@@ -1,0 +1,6 @@
+4d0cffc4945b3a061be266d3a9ebfb4596dd3882bcc4bebb3c500684ded34c86  ./linux/bullhead-dwc3-qscratch-bit12-bit13.patch
+f04da902bedf585b64f753be4f5600e1f22ac904e2465ce6beb8eb35e3eb4aca  ./linux/bullhead-dwc3-tcsr-mux-observe.patch
+f5681706872782316b41f7441b1d267ddc52a69b6995c96e972e730a921cc0f1  ./linux/bullhead-dwc3-tcsr-mux.patch
+953477b71341da27e2fdcec4f1ef33ba5389321722a8d809c01a1c49cf29917f  ./lk2nd/bullhead-remove-usb-mux-write.patch
+71769c82dbd5da4ad8734605f19deae6af5d1c2bb6abb4675ef5f7889456b170  ./rtc/0001-rtc-add-Bullhead-RTC-offset-persistence-backend.patch
+fc2cc259a6f990e73c19bab8088fa4cdb314d4d3df678c20dece5cdb30609b35  ./rtc/0002-rtc-pm8xxx-add-Bullhead-read-only-PMIC-RTC-with-kern.patch

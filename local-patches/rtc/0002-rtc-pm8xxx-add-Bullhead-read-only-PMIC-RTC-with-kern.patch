@@ -1,0 +1,547 @@
+From 40ddd9cdb3f8024dda7f7663521e6405cbd32dcb Mon Sep 17 00:00:00 2001
+From: Bullhead RTC contributors <bullhead-rtc@localhost>
+Date: Thu, 17 Dec 2026 23:42:22 +0800
+Subject: [PATCH 2/2] rtc: pm8xxx: add Bullhead read-only PMIC RTC with
+ kernel-persisted UTC offset
+
+Wire the Bullhead-only offset backend into the PM8xxx RTC driver and its
+Kconfig and Makefile. Read the PMIC counter without writing its RTC
+registers; persist explicitly set UTC offsets on the verified root
+filesystem. The initial version does not restore the system wall clock
+at boot.
+---
+ drivers/rtc/Kconfig      |  25 ++++
+ drivers/rtc/Makefile     |   4 +
+ drivers/rtc/rtc-pm8xxx.c | 250 ++++++++++++++++++++++++++++++++++++---
+ 3 files changed, 264 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+index 66eb11222..12a06b253 100644
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -1778,6 +1778,31 @@ config RTC_DRV_PM8XXX
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called rtc-pm8xxx.
+ 
++# begin bullhead RTC persist (frozen fragment 921bf1ed)
++# Insert beside RTC_DRV_PM8XXX in drivers/rtc/Kconfig.
++config RTC_DRV_PM8XXX_BULLHEAD_PERSIST
++	bool "Bullhead PM8994 RTC trusted-xattr persistence"
++	depends on RTC_DRV_PM8XXX=y && OF && BLOCK
++	select RTC_BULLHEAD_PERSIST
++	help
++	  Enable the Bullhead-only, built-in PM8994 RTC offset path. When enabled,
++	  the RTC driver must reject every non-Bullhead machine or mismatched RTC
++	  node before entering the generic PM8XXX probe path. Leave disabled for
++	  other PM8XXX platforms.
++
++config RTC_BULLHEAD_PERSIST
++	bool
++	select CRC32
++
++config RTC_BULLHEAD_PERSIST_FS_UUID
++	string "Expected Bullhead userdata ext4 filesystem UUID"
++	depends on RTC_BULLHEAD_PERSIST
++	default ""
++	help
++	  Set this to the ext4 filesystem UUID confirmed on the target device.
++	  Empty or invalid values fail closed before any xattr access. Historical
++	  UUIDs are not defaults and must be re-confirmed before device use.
++# end bullhead RTC persist
+ config RTC_DRV_TEGRA
+ 	tristate "NVIDIA Tegra Internal RTC driver"
+ 	depends on ARCH_TEGRA || COMPILE_TEST
+diff --git a/drivers/rtc/Makefile b/drivers/rtc/Makefile
+index f62340ecc..5846ded54 100644
+--- a/drivers/rtc/Makefile
++++ b/drivers/rtc/Makefile
+@@ -134,6 +134,10 @@ obj-$(CONFIG_RTC_DRV_PIC32)	+= rtc-pic32.o
+ obj-$(CONFIG_RTC_DRV_PL030)	+= rtc-pl030.o
+ obj-$(CONFIG_RTC_DRV_PL031)	+= rtc-pl031.o
+ obj-$(CONFIG_RTC_DRV_PM8XXX)	+= rtc-pm8xxx.o
++# begin bullhead RTC persist (frozen fragment f6d5b2ba)
++# Insert in drivers/rtc/Makefile.
++obj-$(CONFIG_RTC_BULLHEAD_PERSIST) += bullhead-rtc-persist.o
++# end bullhead RTC persist
+ obj-$(CONFIG_RTC_DRV_POLARFIRE_SOC)	+= rtc-mpfs.o
+ obj-$(CONFIG_RTC_DRV_PS3)	+= rtc-ps3.o
+ obj-$(CONFIG_RTC_DRV_PXA)	+= rtc-pxa.o
+diff --git a/drivers/rtc/rtc-pm8xxx.c b/drivers/rtc/rtc-pm8xxx.c
+index c32fba550..8d5b02b19 100644
+--- a/drivers/rtc/rtc-pm8xxx.c
++++ b/drivers/rtc/rtc-pm8xxx.c
+@@ -6,7 +6,9 @@
+  * Copyright (c) 2023, Linaro Limited
+  */
+ #include <linux/of.h>
++#include <linux/overflow.h>
+ #include <linux/module.h>
++#include <linux/kconfig.h>
+ #include <linux/nvmem-consumer.h>
+ #include <linux/init.h>
+ #include <linux/rtc.h>
+@@ -17,6 +19,9 @@
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ 
++#if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
++#include <linux/bullhead_rtc_persist.h>
++#endif
+ #include <linux/unaligned.h>
+ 
+ /* RTC_CTRL register bit fields */
+@@ -65,6 +70,9 @@ struct pm8xxx_rtc {
+ 	const struct pm8xxx_rtc_regs *regs;
+ 	struct device *dev;
+ 	struct nvmem_cell *nvmem_cell;
++#if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
++	struct bullhead_rtc_persist *persist;
++#endif
+ 	u32 offset;
+ };
+ 
+@@ -110,7 +118,7 @@ static int pm8xxx_rtc_write_nvmem_offset(struct pm8xxx_rtc *rtc_dd, u32 offset)
+ 	return 0;
+ }
+ 
+-static int pm8xxx_rtc_read_offset(struct pm8xxx_rtc *rtc_dd)
++static int __maybe_unused pm8xxx_rtc_read_offset(struct pm8xxx_rtc *rtc_dd)
+ {
+ 	if (!rtc_dd->nvmem_cell)
+ 		return 0;
+@@ -118,6 +126,18 @@ static int pm8xxx_rtc_read_offset(struct pm8xxx_rtc *rtc_dd)
+ 	return pm8xxx_rtc_read_nvmem_offset(rtc_dd);
+ }
+ 
++static int pm8xxx_rtc_read_error(struct pm8xxx_rtc *rtc_dd, int error)
++{
++#if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
++	int rc;
++
++	rc = bullhead_rtc_persist_freeze(rtc_dd->persist);
++	if (rc)
++		dev_err(rtc_dd->dev, "failed to latch RTC read fault: %d\n", rc);
++#endif
++	return error;
++}
++
+ static int pm8xxx_rtc_read_raw(struct pm8xxx_rtc *rtc_dd, u32 *secs)
+ {
+ 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
+@@ -127,7 +147,7 @@ static int pm8xxx_rtc_read_raw(struct pm8xxx_rtc *rtc_dd, u32 *secs)
+ 
+ 	rc = regmap_bulk_read(rtc_dd->regmap, regs->read, value, sizeof(value));
+ 	if (rc)
+-		return rc;
++		return pm8xxx_rtc_read_error(rtc_dd, rc);
+ 
+ 	/*
+ 	 * Read the LSB again and check if there has been a carry over.
+@@ -135,13 +155,13 @@ static int pm8xxx_rtc_read_raw(struct pm8xxx_rtc *rtc_dd, u32 *secs)
+ 	 */
+ 	rc = regmap_read(rtc_dd->regmap, regs->read, &reg);
+ 	if (rc < 0)
+-		return rc;
++		return pm8xxx_rtc_read_error(rtc_dd, rc);
+ 
+ 	if (reg < value[0]) {
+ 		rc = regmap_bulk_read(rtc_dd->regmap, regs->read, value,
+ 				      sizeof(value));
+ 		if (rc)
+-			return rc;
++			return pm8xxx_rtc_read_error(rtc_dd, rc);
+ 	}
+ 
+ 	*secs = get_unaligned_le32(value);
+@@ -149,7 +169,8 @@ static int pm8xxx_rtc_read_raw(struct pm8xxx_rtc *rtc_dd, u32 *secs)
+ 	return 0;
+ }
+ 
+-static int pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
++static int __maybe_unused
++pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
+ {
+ 	u32 raw_secs;
+ 	u32 offset;
+@@ -185,7 +206,8 @@ static int pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
+  * 5. Enable rtc if disabled in step 2.
+  * 6. Enable alarm if disabled in step 1.
+  */
+-static int __pm8xxx_rtc_set_time(struct pm8xxx_rtc *rtc_dd, u32 secs)
++static int __maybe_unused
++__pm8xxx_rtc_set_time(struct pm8xxx_rtc *rtc_dd, u32 secs)
+ {
+ 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
+ 	u8 value[NUM_8_BIT_RTC_REGS];
+@@ -236,11 +258,118 @@ static int __pm8xxx_rtc_set_time(struct pm8xxx_rtc *rtc_dd, u32 secs)
+ 	return 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
++static int pm8xxx_rtc_read_virtual_time(struct pm8xxx_rtc *rtc_dd,
++					struct rtc_time *tm)
++{
++	struct bullhead_rtc_persist_record record;
++	time64_t utc;
++	u32 raw_now;
++	int rc;
++
++	rc = bullhead_rtc_persist_get(rtc_dd->persist, &record);
++	if (rc == -EAGAIN)
++		return -ENODATA;
++	if (rc)
++		return rc;
++
++	if (record.raw_anchor < 0 || record.raw_anchor > U32_MAX ||
++	    check_add_overflow(record.raw_anchor, record.offset, &utc) ||
++	    utc < 0 || utc > U32_MAX)
++		return -EUCLEAN;
++
++	rc = pm8xxx_rtc_read_raw(rtc_dd, &raw_now);
++	if (rc)
++		return rc;
++
++	if ((s64)raw_now < record.raw_anchor) {
++		rc = bullhead_rtc_persist_mark_invalid(rtc_dd->persist);
++		if (rc)
++			return rc;
++		return -ENODATA;
++	}
++
++	if (check_add_overflow((s64)raw_now, record.offset, &utc) ||
++	    utc < 0 || utc > U32_MAX)
++		return -EUCLEAN;
++
++	rtc_time64_to_tm(utc, tm);
++	dev_dbg(rtc_dd->dev, "read virtual time: %ptR (%u + %lld)\n",
++		tm, raw_now, record.offset);
++
++	return 0;
++}
++#endif
++
++#if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
++static int pm8xxx_rtc_set_virtual_time(struct pm8xxx_rtc *rtc_dd,
++				       struct rtc_time *tm)
++{
++	struct bullhead_rtc_persist_record candidate;
++	struct bullhead_rtc_persist_record old_record = { };
++	time64_t requested, check, old_utc;
++	u32 raw_now;
++	bool have_current = false;
++	int rc;
++
++	rc = bullhead_rtc_persist_get(rtc_dd->persist, &old_record);
++	if (rc == -EAGAIN)
++		return rc;
++	if (rc && rc != -ENODATA)
++		return rc;
++	have_current = !rc;
++	if (have_current &&
++	    (old_record.raw_anchor < 0 || old_record.raw_anchor > U32_MAX ||
++	     check_add_overflow(old_record.raw_anchor, old_record.offset, &old_utc) ||
++	     old_utc < 0 || old_utc > U32_MAX))
++		return -EUCLEAN;
++
++	requested = rtc_tm_to_time64(tm);
++	if (requested < 0 || requested > U32_MAX)
++		return -ERANGE;
++
++	rc = pm8xxx_rtc_read_raw(rtc_dd, &raw_now);
++	if (rc)
++		return rc;
++	if (have_current) {
++		if ((s64)raw_now < old_record.raw_anchor) {
++			rc = bullhead_rtc_persist_mark_invalid(rtc_dd->persist);
++			if (rc)
++				return rc;
++		}
++	}
++
++	candidate.raw_anchor = raw_now;
++	candidate.offset = requested - (s64)raw_now;
++	if (check_add_overflow(candidate.raw_anchor, candidate.offset, &check) ||
++	    check != requested || check < 0 || check > U32_MAX)
++		return -ERANGE;
++
++	/* Even an unchanged offset needs a fresh durable SET acknowledgement. */
++	rc = bullhead_rtc_persist_commit(rtc_dd->persist, &candidate);
++	if (rc < 0)
++		return rc;
++	if (rc != 0)
++		return -EIO;
++
++	dev_dbg(rtc_dd->dev, "committed virtual RTC offset: %lld\n",
++		candidate.offset);
++
++	return 0;
++}
++#endif
++
+ static int pm8xxx_rtc_set_time(struct device *dev, struct rtc_time *tm)
+ {
+ 	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
++#if !IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
+ 	u32 secs;
+ 	int rc;
++#endif
++
++#if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
++	return pm8xxx_rtc_set_virtual_time(rtc_dd, tm);
++#else
+ 
+ 	secs = rtc_tm_to_time64(tm);
+ 
+@@ -255,13 +384,20 @@ static int pm8xxx_rtc_set_time(struct device *dev, struct rtc_time *tm)
+ 	dev_dbg(dev, "set time: %ptRd %ptRt (%u + %u)\n", tm, tm,
+ 			secs - rtc_dd->offset, rtc_dd->offset);
+ 	return 0;
++#endif
+ }
+ 
+ static int pm8xxx_rtc_read_time(struct device *dev, struct rtc_time *tm)
+ {
+ 	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
++#if !IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
+ 	u32 secs;
+ 	int rc;
++#endif
++
++#if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
++	return pm8xxx_rtc_read_virtual_time(rtc_dd, tm);
++#else
+ 
+ 	rc = pm8xxx_rtc_read_raw(rtc_dd, &secs);
+ 	if (rc)
+@@ -273,9 +409,11 @@ static int pm8xxx_rtc_read_time(struct device *dev, struct rtc_time *tm)
+ 	dev_dbg(dev, "read time: %ptRd %ptRt (%u + %u)\n", tm, tm,
+ 			secs - rtc_dd->offset, rtc_dd->offset);
+ 	return 0;
++#endif
+ }
+ 
+-static int pm8xxx_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alarm)
++static int __maybe_unused
++pm8xxx_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alarm)
+ {
+ 	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
+ 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
+@@ -309,7 +447,8 @@ static int pm8xxx_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alarm)
+ 	return 0;
+ }
+ 
+-static int pm8xxx_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alarm)
++static int __maybe_unused
++pm8xxx_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alarm)
+ {
+ 	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
+ 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
+@@ -338,7 +477,8 @@ static int pm8xxx_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alarm)
+ 	return 0;
+ }
+ 
+-static int pm8xxx_rtc_alarm_irq_enable(struct device *dev, unsigned int enable)
++static int __maybe_unused
++pm8xxx_rtc_alarm_irq_enable(struct device *dev, unsigned int enable)
+ {
+ 	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
+ 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
+@@ -367,6 +507,7 @@ static int pm8xxx_rtc_alarm_irq_enable(struct device *dev, unsigned int enable)
+ 	return 0;
+ }
+ 
++#if !IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
+ static const struct rtc_class_ops pm8xxx_rtc_ops = {
+ 	.read_time	= pm8xxx_rtc_read_time,
+ 	.set_time	= pm8xxx_rtc_set_time,
+@@ -374,8 +515,17 @@ static const struct rtc_class_ops pm8xxx_rtc_ops = {
+ 	.read_alarm	= pm8xxx_rtc_read_alarm,
+ 	.alarm_irq_enable = pm8xxx_rtc_alarm_irq_enable,
+ };
++#endif
++
++#if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
++static const struct rtc_class_ops bullhead_rtc_ops = {
++	.read_time	= pm8xxx_rtc_read_time,
++	.set_time	= pm8xxx_rtc_set_time,
++};
++#endif
+ 
+-static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
++static irqreturn_t __maybe_unused
++pm8xxx_alarm_trigger(int irq, void *dev_id)
+ {
+ 	struct pm8xxx_rtc *rtc_dd = dev_id;
+ 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
+@@ -398,7 +548,7 @@ static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
+-static int pm8xxx_rtc_enable(struct pm8xxx_rtc *rtc_dd)
++static int __maybe_unused pm8xxx_rtc_enable(struct pm8xxx_rtc *rtc_dd)
+ {
+ 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
+ 
+@@ -455,16 +605,59 @@ static const struct of_device_id pm8xxx_id_table[] = {
+ };
+ MODULE_DEVICE_TABLE(of, pm8xxx_id_table);
+ 
++#if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
++static bool pm8xxx_rtc_is_bullhead_pm8994(struct device_node *rtc_np)
++{
++	struct device_node *pmic_np = of_get_parent(rtc_np);
++	u32 sid, rtc_base, alarm_base;
++	bool match;
++
++	if (!pmic_np)
++		return false;
++
++	match = of_machine_is_compatible("lg,bullhead") &&
++		of_device_is_compatible(rtc_np, "qcom,pm8941-rtc") &&
++		of_device_is_compatible(pmic_np, "qcom,pm8994") &&
++		!of_property_read_u32_index(pmic_np, "reg", 0, &sid) &&
++		sid == 0 &&
++		!of_property_read_u32_index(rtc_np, "reg", 0, &rtc_base) &&
++		rtc_base == 0x6000 &&
++		!of_property_read_u32_index(rtc_np, "reg", 1, &alarm_base) &&
++		alarm_base == 0x6100;
++
++	of_node_put(pmic_np);
++	return match;
++}
++
++static void pm8xxx_rtc_persist_unregister_action(void *data)
++{
++	bullhead_rtc_persist_unregister(data);
++}
++#endif
++
+ static int pm8xxx_rtc_probe(struct platform_device *pdev)
+ {
+ 	const struct of_device_id *match;
+ 	struct pm8xxx_rtc *rtc_dd;
+ 	int rc;
+ 
++#if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
++	if (!of_machine_is_compatible("lg,bullhead"))
++		return -ENODEV;
++#endif
++
+ 	match = of_match_node(pm8xxx_id_table, pdev->dev.of_node);
+ 	if (!match)
+ 		return -ENXIO;
+ 
++#if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
++	if (match->data != &pm8941_regs ||
++	    !pm8xxx_rtc_is_bullhead_pm8994(pdev->dev.of_node) ||
++	    of_property_read_bool(pdev->dev.of_node, "allow-set-time") ||
++	    of_property_read_bool(pdev->dev.of_node, "start-year"))
++		return -ENODEV;
++#endif
++
+ 	rtc_dd = devm_kzalloc(&pdev->dev, sizeof(*rtc_dd), GFP_KERNEL);
+ 	if (rtc_dd == NULL)
+ 		return -ENOMEM;
+@@ -473,12 +666,25 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
+ 	if (!rtc_dd->regmap)
+ 		return -ENXIO;
+ 
++	rtc_dd->regs = match->data;
++	rtc_dd->dev = &pdev->dev;
++#if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
++	rtc_dd->persist = bullhead_rtc_persist_register(&pdev->dev);
++	if (IS_ERR(rtc_dd->persist))
++		return PTR_ERR(rtc_dd->persist);
++
++	rc = devm_add_action_or_reset(&pdev->dev,
++				      pm8xxx_rtc_persist_unregister_action,
++				      rtc_dd->persist);
++	if (rc)
++		return rc;
++#else
+ 	rtc_dd->alarm_irq = platform_get_irq(pdev, 0);
+ 	if (rtc_dd->alarm_irq < 0)
+ 		return -ENXIO;
+ 
+ 	rtc_dd->allow_set_time = of_property_read_bool(pdev->dev.of_node,
+-						      "allow-set-time");
++							      "allow-set-time");
+ 
+ 	rtc_dd->nvmem_cell = devm_nvmem_cell_get(&pdev->dev, "offset");
+ 	if (IS_ERR(rtc_dd->nvmem_cell)) {
+@@ -488,9 +694,6 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
+ 		rtc_dd->nvmem_cell = NULL;
+ 	}
+ 
+-	rtc_dd->regs = match->data;
+-	rtc_dd->dev = &pdev->dev;
+-
+ 	if (!rtc_dd->allow_set_time) {
+ 		rc = pm8xxx_rtc_read_offset(rtc_dd);
+ 		if (rc)
+@@ -500,39 +703,54 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
+ 	rc = pm8xxx_rtc_enable(rtc_dd);
+ 	if (rc)
+ 		return rc;
++#endif
+ 
+ 	platform_set_drvdata(pdev, rtc_dd);
+ 
++#if !IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
+ 	device_init_wakeup(&pdev->dev, 1);
++#endif
+ 
+ 	rtc_dd->rtc = devm_rtc_allocate_device(&pdev->dev);
+ 	if (IS_ERR(rtc_dd->rtc))
+ 		return PTR_ERR(rtc_dd->rtc);
+ 
++#if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
++	rtc_dd->rtc->ops = &bullhead_rtc_ops;
++	clear_bit(RTC_FEATURE_ALARM, rtc_dd->rtc->features);
++	clear_bit(RTC_FEATURE_UPDATE_INTERRUPT, rtc_dd->rtc->features);
++#else
+ 	rtc_dd->rtc->ops = &pm8xxx_rtc_ops;
++#endif
+ 	rtc_dd->rtc->range_max = U32_MAX;
+ 
++#if !IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
+ 	rc = devm_request_any_context_irq(&pdev->dev, rtc_dd->alarm_irq,
+ 					  pm8xxx_alarm_trigger,
+ 					  IRQF_TRIGGER_RISING,
+ 					  "pm8xxx_rtc_alarm", rtc_dd);
+ 	if (rc < 0)
+ 		return rc;
++#endif
+ 
+ 	rc = devm_rtc_register_device(rtc_dd->rtc);
+ 	if (rc)
+ 		return rc;
+ 
++#if !IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
+ 	rc = dev_pm_set_wake_irq(&pdev->dev, rtc_dd->alarm_irq);
+ 	if (rc)
+ 		return rc;
++#endif
+ 
+ 	return 0;
+ }
+ 
+ static void pm8xxx_remove(struct platform_device *pdev)
+ {
++#if !IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
+ 	dev_pm_clear_wake_irq(&pdev->dev);
++#endif
+ }
+ 
+ static struct platform_driver pm8xxx_rtc_driver = {
+@@ -541,6 +759,8 @@ static struct platform_driver pm8xxx_rtc_driver = {
+ 	.driver	= {
+ 		.name		= "rtc-pm8xxx",
+ 		.of_match_table	= pm8xxx_id_table,
++		.suppress_bind_attrs =
++			IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST),
+ 	},
+ };
+ 
+-- 
+2.47.3

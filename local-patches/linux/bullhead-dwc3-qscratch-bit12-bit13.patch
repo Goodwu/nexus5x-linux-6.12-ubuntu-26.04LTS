@@ -1,0 +1,42 @@
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -25,7 +25,10 @@
+ #include "core.h"
+ 
+ /* USB QSCRATCH Hardware registers */
++#define QSCRATCH_HS_COMMON			0xec
+ #define QSCRATCH_HS_PHY_CTRL			0x10
++#define COMMON_VBUSVLDEXTSEL0			BIT(12)
++#define VBUSVLDEXT0				BIT(13)
+ #define UTMI_OTG_VBUS_VALID			BIT(20)
+ #define SW_SESSVLD_SEL				BIT(28)
+ 
+@@ -118,16 +121,26 @@
+ 
+ static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
+ {
++	u32 hs_phy_ctrl = UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL;
++	bool bullhead_wrapper = of_machine_is_compatible("lg,bullhead") &&
++		of_device_is_compatible(qcom->dev->of_node, "qcom,msm8994-dwc3");
++
++	if (bullhead_wrapper)
++		hs_phy_ctrl |= VBUSVLDEXT0;
++
+ 	if (enable) {
+ 		dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_SS_PHY_CTRL,
+ 				  LANE0_PWR_PRESENT);
++		if (bullhead_wrapper)
++			dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_HS_COMMON,
++					  COMMON_VBUSVLDEXTSEL0);
+ 		dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_HS_PHY_CTRL,
+-				  UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
++				  hs_phy_ctrl);
+ 	} else {
+ 		dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_SS_PHY_CTRL,
+ 				  LANE0_PWR_PRESENT);
+ 		dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_HS_PHY_CTRL,
+-				  UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
++				  hs_phy_ctrl);
+ 	}
+ }
+ 

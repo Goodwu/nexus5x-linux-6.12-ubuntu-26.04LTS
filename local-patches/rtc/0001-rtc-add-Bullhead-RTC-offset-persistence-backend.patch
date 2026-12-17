@@ -1,0 +1,1048 @@
+From dea66c517b517d8777a5c270b2179c9b3974d7e4 Mon Sep 17 00:00:00 2001
+From: Bullhead RTC contributors <bullhead-rtc@localhost>
+Date: Thu, 17 Dec 2026 23:42:21 +0800
+Subject: [PATCH 1/2] rtc: add Bullhead RTC offset persistence backend
+
+Add the frozen trusted-xattr backend and its interface. The backend
+verifies the target root, persists a checked offset record and freezes
+RTC access when a write cannot be confirmed. Wire it into the PM8xxx
+RTC driver in the following commit.
+---
+ drivers/rtc/bullhead-rtc-persist.c   | 961 +++++++++++++++++++++++++++
+ include/linux/bullhead_rtc_persist.h |  57 ++
+ 2 files changed, 1018 insertions(+)
+ create mode 100644 drivers/rtc/bullhead-rtc-persist.c
+ create mode 100644 include/linux/bullhead_rtc_persist.h
+
+diff --git a/drivers/rtc/bullhead-rtc-persist.c b/drivers/rtc/bullhead-rtc-persist.c
+new file mode 100644
+index 000000000..b1d162de5
+--- /dev/null
++++ b/drivers/rtc/bullhead-rtc-persist.c
+@@ -0,0 +1,961 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bullhead RTC offset persistence on the verified init_pid_ns PID 1 root.
++ * This backend is built-in so boot-latched uncertainty survives RTC unbind and
++ * rebind. It never accesses PMIC registers or calls back into the RTC driver.
++ */
++#include <linux/capability.h>
++#include <linux/completion.h>
++#include <linux/crc32.h>
++#include <linux/cred.h>
++#include <linux/dcache.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/blk_types.h>
++#include <linux/blkdev.h>
++#include <linux/build_bug.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/fs_struct.h>
++#include <linux/gfp.h>
++#include <linux/init.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/kref.h>
++#include <linux/major.h>
++#include <linux/module.h>
++#include <linux/mnt_idmapping.h>
++#include <linux/mount.h>
++#include <linux/namei.h>
++#include <linux/overflow.h>
++#include <linux/pid.h>
++#include <linux/pid_namespace.h>
++#include <linux/refcount.h>
++#include <linux/sched/task.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/uuid.h>
++#include <linux/workqueue.h>
++#include <linux/xattr.h>
++
++#include <linux/bullhead_rtc_persist.h>
++
++#define BULLHEAD_RTC_XATTR		"trusted.bullhead_rtc_v1"
++#define BULLHEAD_RTC_RECORD_SIZE	40
++#define BULLHEAD_RTC_SOURCE		1
++#define BULLHEAD_RTC_PARTNO		45
++#define BULLHEAD_RTC_DIRSYNC_TIMEOUT	msecs_to_jiffies(3000)
++#define BULLHEAD_RTC_RETRY_INITIAL	msecs_to_jiffies(100)
++#define BULLHEAD_RTC_RETRY_MAX		msecs_to_jiffies(5000)
++/* Retry a wrong ext4 root for about 40 seconds, then fail closed. */
++#define BULLHEAD_RTC_EXDEV_RETRY_MAX	12
++
++struct bullhead_rtc_xattr_record {
++	u8 magic[8];
++	__le16 version;
++	__le16 length;
++	__le32 source;
++	__le64 raw_anchor;
++	__le64 offset;
++	__le32 reserved;
++	__le32 crc32c;
++} __packed;
++
++static_assert(sizeof(struct bullhead_rtc_xattr_record) ==
++	      BULLHEAD_RTC_RECORD_SIZE);
++static_assert(offsetof(struct bullhead_rtc_xattr_record, raw_anchor) == 16);
++static_assert(offsetof(struct bullhead_rtc_xattr_record, offset) == 24);
++static_assert(offsetof(struct bullhead_rtc_xattr_record, crc32c) == 36);
++
++enum bullhead_persist_state {
++	BULLHEAD_PERSIST_UNLOADED,
++	BULLHEAD_PERSIST_UNCALIBRATED,
++	BULLHEAD_PERSIST_READY,
++};
++
++enum bullhead_req_phase {
++	BULLHEAD_REQ_QUEUED,
++	BULLHEAD_REQ_PREFLIGHT,
++	BULLHEAD_REQ_WRITE_STARTED,
++	BULLHEAD_REQ_DONE,
++};
++
++struct bullhead_persist_req;
++
++struct bullhead_rtc_persist {
++	struct kref ref;
++	struct device *rtc_dev;
++	u64 generation;
++	bool dying;
++	atomic_t load_queued;
++	struct delayed_work root_retry_work;
++	atomic_t retry_active;
++	unsigned long retry_delay;
++	u32 exdev_retries;
++	struct bullhead_persist_req *commit_pending;
++};
++
++struct bullhead_persist_req {
++	struct work_struct work;
++	struct completion done;
++	refcount_t refs;
++	struct bullhead_rtc_persist *persist;
++	struct bullhead_rtc_persist_record candidate;
++	bool commit;
++	bool cancelled;
++	enum bullhead_req_phase phase;
++	int result;
++};
++
++/* These fields intentionally outlive every RTC device binding in this boot. */
++static DEFINE_SPINLOCK(bullhead_state_lock);
++static struct bullhead_rtc_persist *bullhead_active;
++static u64 bullhead_generation;
++static bool bullhead_latch_initialized;
++static bool bullhead_frozen;
++static bool bullhead_raw_invalid;
++static enum bullhead_persist_state bullhead_state;
++static struct bullhead_rtc_persist_record bullhead_record;
++static int bullhead_last_load_error = -EAGAIN;
++static struct workqueue_struct *bullhead_wq;
++
++static bool bullhead_handle_live_locked(struct bullhead_rtc_persist *persist)
++{
++	return persist && !persist->dying && bullhead_active == persist &&
++	       persist->generation == bullhead_generation;
++}
++
++static void bullhead_persist_release(struct kref *ref)
++{
++	struct bullhead_rtc_persist *persist =
++		container_of(ref, struct bullhead_rtc_persist, ref);
++
++	spin_lock(&bullhead_state_lock);
++	if (bullhead_active == persist)
++		bullhead_active = NULL;
++	spin_unlock(&bullhead_state_lock);
++	put_device(persist->rtc_dev);
++	kfree(persist);
++}
++
++static void bullhead_req_put(struct bullhead_persist_req *req)
++{
++	if (!refcount_dec_and_test(&req->refs))
++		return;
++
++	kref_put(&req->persist->ref, bullhead_persist_release);
++	kfree(req);
++}
++
++static bool bullhead_record_valid(const struct bullhead_rtc_persist_record *r)
++{
++	s64 utc;
++
++	if (r->raw_anchor < 0 || r->raw_anchor > U32_MAX)
++		return false;
++	if (check_add_overflow(r->raw_anchor, r->offset, &utc))
++		return false;
++	return utc >= 0 && utc <= U32_MAX;
++}
++
++static void bullhead_encode_record(
++	const struct bullhead_rtc_persist_record *in,
++	struct bullhead_rtc_xattr_record *out)
++{
++	static const u8 magic[8] = { 'B', 'H', 'R', 'T', 'O', 'F', 'F', 0 };
++
++	memset(out, 0, sizeof(*out));
++	memcpy(out->magic, magic, sizeof(magic));
++	out->version = cpu_to_le16(1);
++	out->length = cpu_to_le16(BULLHEAD_RTC_RECORD_SIZE);
++	out->source = cpu_to_le32(BULLHEAD_RTC_SOURCE);
++	out->raw_anchor = cpu_to_le64((u64)in->raw_anchor);
++	out->offset = cpu_to_le64((u64)in->offset);
++	out->crc32c = cpu_to_le32(__crc32c_le(~0U, (u8 *)out, 36) ^ ~0U);
++}
++
++static int bullhead_decode_record(const void *value, size_t len,
++				  struct bullhead_rtc_persist_record *out)
++{
++	const struct bullhead_rtc_xattr_record *wire = value;
++	static const u8 magic[8] = { 'B', 'H', 'R', 'T', 'O', 'F', 'F', 0 };
++	u32 crc;
++
++	if (len != sizeof(*wire) || memcmp(wire->magic, magic, sizeof(magic)) ||
++	    le16_to_cpu(wire->version) != 1 ||
++	    le16_to_cpu(wire->length) != sizeof(*wire) ||
++	    le32_to_cpu(wire->source) != BULLHEAD_RTC_SOURCE ||
++	    le32_to_cpu(wire->reserved))
++		return -EUCLEAN;
++
++	crc = __crc32c_le(~0U, (const u8 *)wire, 36) ^ ~0U;
++	if (crc != le32_to_cpu(wire->crc32c))
++		return -EUCLEAN;
++
++	out->raw_anchor = (s64)le64_to_cpu(wire->raw_anchor);
++	out->offset = (s64)le64_to_cpu(wire->offset);
++	return bullhead_record_valid(out) ? 0 : -EUCLEAN;
++}
++
++static int bullhead_get_pid1_root(struct path *root)
++{
++	struct task_struct *task;
++	struct fs_struct *fs;
++	struct pid *pid;
++
++	rcu_read_lock();
++	pid = find_pid_ns(1, &init_pid_ns);
++	task = pid ? get_pid_task(pid, PIDTYPE_PID) : NULL;
++	rcu_read_unlock();
++	if (!task)
++		return -EAGAIN;
++
++	task_lock(task);
++	fs = task->fs;
++	if (fs)
++		get_fs_root(fs, root);
++	task_unlock(task);
++	put_task_struct(task);
++	if (!fs)
++		return -EAGAIN;
++	return 0;
++}
++
++static int bullhead_check_userdata_root(const struct path *root)
++{
++	struct super_block *sb = root->dentry->d_sb;
++	struct inode *inode = d_inode(root->dentry);
++	struct block_device *bdev = sb->s_bdev;
++	uuid_t expected;
++	bool dentry_ok;
++
++	if (!sb->s_type)
++		return -EXDEV;
++	if (!strcmp(sb->s_type->name, "rootfs") ||
++	    !strcmp(sb->s_type->name, "ramfs"))
++		return -EAGAIN;
++	if (strcmp(sb->s_type->name, "ext4"))
++		return -EXDEV;
++	if (strnlen(CONFIG_RTC_BULLHEAD_PERSIST_FS_UUID,
++		    UUID_STRING_LEN + 1) != UUID_STRING_LEN ||
++	    uuid_parse(CONFIG_RTC_BULLHEAD_PERSIST_FS_UUID, &expected) ||
++	    uuid_is_null(&expected))
++		return -EOPNOTSUPP;
++	if (sb->s_user_ns != &init_user_ns || !bdev || !bdev->bd_disk ||
++	    !uuid_equal(&sb->s_uuid, &expected) ||
++	    !bdev_is_partition(bdev) || bdev_partno(bdev) != BULLHEAD_RTC_PARTNO ||
++	    bdev->bd_disk->major != MMC_BLOCK_MAJOR || !bdev->bd_meta_info ||
++	    strncmp((const char *)bdev->bd_meta_info->volname, "userdata",
++		    sizeof("userdata")) ||
++	    root->mnt->mnt_root != root->dentry ||
++	    mnt_idmap(root->mnt) != &nop_mnt_idmap || !inode ||
++	    !S_ISDIR(inode->i_mode) || !uid_eq(inode->i_uid, GLOBAL_ROOT_UID) ||
++	    !gid_eq(inode->i_gid, GLOBAL_ROOT_GID) || (inode->i_mode & 0022))
++		return -EXDEV;
++
++	spin_lock(&root->dentry->d_lock);
++	dentry_ok = !d_unhashed(root->dentry) &&
++		    !(root->dentry->d_flags & DCACHE_DISCONNECTED) &&
++		    root->dentry->d_parent == sb->s_root &&
++		    root->dentry->d_name.len == sizeof("linux") - 1 &&
++		    !memcmp(root->dentry->d_name.name, "linux",
++			    sizeof("linux") - 1);
++	spin_unlock(&root->dentry->d_lock);
++	return dentry_ok ? 0 : -EXDEV;
++}
++
++static int bullhead_get_verified_root(struct path *root)
++{
++	int ret;
++
++	if (!ns_capable(&init_user_ns, CAP_SYS_ADMIN))
++		return -EPERM;
++	ret = bullhead_get_pid1_root(root);
++	if (ret)
++		return ret;
++	ret = bullhead_check_userdata_root(root);
++	if (ret)
++		path_put(root);
++	return ret;
++}
++
++static int bullhead_verify_root_unchanged(const struct path *expected)
++{
++	struct path current_root;
++	int ret;
++
++	ret = bullhead_get_verified_root(&current_root);
++	if (ret)
++		return ret;
++	ret = expected->mnt == current_root.mnt &&
++	      expected->dentry == current_root.dentry ? 0 : -EXDEV;
++	path_put(&current_root);
++	return ret;
++}
++
++static int bullhead_read_xattr(const struct path *root,
++			       struct bullhead_rtc_persist_record *record)
++{
++	struct bullhead_rtc_xattr_record wire;
++	ssize_t len;
++
++	len = vfs_getxattr(mnt_idmap(root->mnt), root->dentry,
++			    BULLHEAD_RTC_XATTR, &wire, sizeof(wire));
++	if (len == -ERANGE)
++		return -EUCLEAN;
++	if (len < 0)
++		return len;
++	if (len != sizeof(wire))
++		return -EUCLEAN;
++	return bullhead_decode_record(&wire, len, record);
++}
++
++static void bullhead_freeze_locked(void)
++{
++	bullhead_frozen = true;
++	bullhead_raw_invalid = false;
++}
++
++static void bullhead_load_work(struct work_struct *work);
++static void bullhead_commit_work(struct work_struct *work);
++static void bullhead_root_retry_work(struct work_struct *work);
++static struct bullhead_persist_req *
++bullhead_new_req(struct bullhead_rtc_persist *persist, bool commit);
++static int bullhead_queue_load(struct bullhead_rtc_persist *persist);
++
++static void bullhead_req_complete(struct bullhead_persist_req *req, int result)
++{
++	struct bullhead_rtc_persist *persist = req->persist;
++
++	spin_lock(&bullhead_state_lock);
++	if (req->phase != BULLHEAD_REQ_DONE) {
++		if (req->commit && persist->commit_pending == req)
++			persist->commit_pending = NULL;
++		req->result = result;
++		req->phase = BULLHEAD_REQ_DONE;
++	}
++	spin_unlock(&bullhead_state_lock);
++	complete_all(&req->done);
++	if (!req->commit)
++		atomic_set(&persist->load_queued, 0);
++	bullhead_req_put(req);
++}
++
++static int bullhead_preflight_mismatch(
++	struct bullhead_rtc_persist *persist,
++	struct bullhead_persist_req *req)
++{
++	int ret;
++
++	spin_lock(&bullhead_state_lock);
++	if (bullhead_frozen)
++		ret = -EUCLEAN;
++	else if (!bullhead_handle_live_locked(persist))
++		ret = -ENODEV;
++	else if (req->cancelled)
++		ret = -ETIMEDOUT;
++	else {
++		bullhead_freeze_locked();
++		ret = -EUCLEAN;
++	}
++	spin_unlock(&bullhead_state_lock);
++	return ret;
++}
++
++static void bullhead_load_work(struct work_struct *work)
++{
++	struct bullhead_persist_req *req =
++		container_of(work, struct bullhead_persist_req, work);
++	struct bullhead_rtc_persist *persist = req->persist;
++	struct bullhead_rtc_persist_record record;
++	struct path root;
++	int ret;
++
++	spin_lock(&bullhead_state_lock);
++	if (!bullhead_handle_live_locked(persist)) {
++		spin_unlock(&bullhead_state_lock);
++		bullhead_req_complete(req, -ENODEV);
++		return;
++	}
++	if (bullhead_frozen) {
++		spin_unlock(&bullhead_state_lock);
++		bullhead_req_complete(req, -EUCLEAN);
++		return;
++	}
++	if (bullhead_state != BULLHEAD_PERSIST_UNLOADED) {
++		spin_unlock(&bullhead_state_lock);
++		bullhead_req_complete(req, 0);
++		return;
++	}
++	spin_unlock(&bullhead_state_lock);
++
++	ret = bullhead_get_verified_root(&root);
++	if (ret)
++		goto record_error;
++	ret = bullhead_read_xattr(&root, &record);
++	{
++		int root_ret = bullhead_verify_root_unchanged(&root);
++
++		if (root_ret)
++			ret = root_ret;
++	}
++	path_put(&root);
++
++	spin_lock(&bullhead_state_lock);
++	if (!bullhead_handle_live_locked(persist) || bullhead_frozen) {
++		ret = bullhead_frozen ? -EUCLEAN : -ENODEV;
++	} else if (!ret) {
++		bullhead_record = record;
++		bullhead_state = BULLHEAD_PERSIST_READY;
++		bullhead_last_load_error = 0;
++	} else if (ret == -ENODATA) {
++		bullhead_state = BULLHEAD_PERSIST_UNCALIBRATED;
++		bullhead_raw_invalid = false;
++		bullhead_last_load_error = 0;
++	} else if (ret == -EUCLEAN) {
++		bullhead_freeze_locked();
++		bullhead_last_load_error = -EUCLEAN;
++	} else {
++		bullhead_last_load_error = ret;
++	}
++	spin_unlock(&bullhead_state_lock);
++	bullhead_req_complete(req, ret);
++	return;
++
++record_error:
++	spin_lock(&bullhead_state_lock);
++	if (bullhead_handle_live_locked(persist) && !bullhead_frozen)
++		bullhead_last_load_error = ret;
++	spin_unlock(&bullhead_state_lock);
++	bullhead_req_complete(req, ret);
++}
++
++static void bullhead_commit_work(struct work_struct *work)
++{
++	struct bullhead_persist_req *req =
++		container_of(work, struct bullhead_persist_req, work);
++	struct bullhead_rtc_persist *persist = req->persist;
++	struct bullhead_rtc_xattr_record wire;
++	struct bullhead_rtc_persist_record on_disk;
++	enum bullhead_persist_state expected_state;
++	struct bullhead_rtc_persist_record expected_record;
++	struct file *dir_file = NULL;
++	struct path root;
++	int flags, ret;
++	bool write_held = false;
++
++	spin_lock(&bullhead_state_lock);
++	if (!bullhead_handle_live_locked(persist)) {
++		ret = -ENODEV;
++		goto unlock_complete;
++	}
++	if (bullhead_frozen) {
++		ret = -EUCLEAN;
++		goto unlock_complete;
++	}
++	if (req->cancelled) {
++		ret = -ETIMEDOUT;
++		goto unlock_complete;
++	}
++	if (bullhead_state == BULLHEAD_PERSIST_UNLOADED) {
++		ret = -EAGAIN;
++		goto unlock_complete;
++	}
++	expected_state = bullhead_state;
++	expected_record = bullhead_record;
++	req->phase = BULLHEAD_REQ_PREFLIGHT;
++	spin_unlock(&bullhead_state_lock);
++
++	ret = bullhead_get_verified_root(&root);
++	if (ret)
++		goto complete;
++	ret = bullhead_read_xattr(&root, &on_disk);
++	{
++		int root_ret = bullhead_verify_root_unchanged(&root);
++
++		if (root_ret) {
++			ret = root_ret;
++			goto path_complete;
++		}
++	}
++	if (ret == -ENODATA && expected_state == BULLHEAD_PERSIST_UNCALIBRATED) {
++		flags = XATTR_CREATE;
++	} else if (!ret && expected_state == BULLHEAD_PERSIST_READY &&
++		   on_disk.raw_anchor == expected_record.raw_anchor &&
++		   on_disk.offset == expected_record.offset) {
++		flags = XATTR_REPLACE;
++	} else if (ret == -ENODATA || !ret || ret == -EUCLEAN) {
++		ret = bullhead_preflight_mismatch(persist, req);
++		goto path_complete;
++	} else {
++		goto path_complete;
++	}
++
++	dir_file = dentry_open(&root, O_RDONLY | O_DIRECTORY, current_cred());
++	if (IS_ERR(dir_file)) {
++		ret = PTR_ERR(dir_file);
++		dir_file = NULL;
++		goto path_complete;
++	}
++	ret = bullhead_verify_root_unchanged(&root);
++	if (ret)
++		goto path_complete;
++	ret = mnt_want_write(root.mnt);
++	if (ret)
++		goto path_complete;
++	write_held = true;
++	ret = bullhead_verify_root_unchanged(&root);
++	if (ret)
++		goto path_complete;
++
++	spin_lock(&bullhead_state_lock);
++	if (req->cancelled || bullhead_frozen ||
++	    !bullhead_handle_live_locked(persist)) {
++		ret = bullhead_frozen ? -EUCLEAN : -ETIMEDOUT;
++		spin_unlock(&bullhead_state_lock);
++		goto path_complete;
++	}
++	req->phase = BULLHEAD_REQ_WRITE_STARTED;
++	spin_unlock(&bullhead_state_lock);
++
++	bullhead_encode_record(&req->candidate, &wire);
++	ret = vfs_setxattr(mnt_idmap(root.mnt), root.dentry,
++			   BULLHEAD_RTC_XATTR, &wire, sizeof(wire), flags);
++	if (ret) {
++		spin_lock(&bullhead_state_lock);
++		bullhead_freeze_locked();
++		spin_unlock(&bullhead_state_lock);
++		ret = -EUCLEAN;
++		goto path_complete;
++	}
++
++	ret = vfs_fsync(dir_file, 0);
++	if (ret) {
++		spin_lock(&bullhead_state_lock);
++		bullhead_freeze_locked();
++		spin_unlock(&bullhead_state_lock);
++		ret = -EUCLEAN;
++		goto path_complete;
++	}
++	ret = bullhead_verify_root_unchanged(&root);
++	if (ret) {
++		spin_lock(&bullhead_state_lock);
++		bullhead_freeze_locked();
++		spin_unlock(&bullhead_state_lock);
++		ret = -EUCLEAN;
++		goto path_complete;
++	}
++
++	spin_lock(&bullhead_state_lock);
++	if (bullhead_frozen || req->cancelled ||
++	    !bullhead_handle_live_locked(persist)) {
++		bullhead_freeze_locked();
++		ret = -EUCLEAN;
++	} else {
++		bullhead_record = req->candidate;
++		bullhead_state = BULLHEAD_PERSIST_READY;
++		bullhead_raw_invalid = false;
++		bullhead_last_load_error = 0;
++		ret = 0;
++		if (persist->commit_pending == req)
++			persist->commit_pending = NULL;
++		req->result = 0;
++		req->phase = BULLHEAD_REQ_DONE;
++	}
++	spin_unlock(&bullhead_state_lock);
++	goto path_complete;
++
++unlock_complete:
++	spin_unlock(&bullhead_state_lock);
++	goto complete;
++path_complete:
++	if (write_held)
++		mnt_drop_write(root.mnt);
++	if (dir_file)
++		fput(dir_file);
++	path_put(&root);
++complete:
++	bullhead_req_complete(req, ret);
++}
++
++static void bullhead_req_work(struct work_struct *work)
++{
++	struct bullhead_persist_req *req =
++		container_of(work, struct bullhead_persist_req, work);
++
++	if (req->commit)
++		bullhead_commit_work(work);
++	else
++		bullhead_load_work(work);
++}
++
++static struct bullhead_persist_req *
++bullhead_new_req(struct bullhead_rtc_persist *persist, bool commit)
++{
++	struct bullhead_persist_req *req;
++
++	req = kzalloc(sizeof(*req), GFP_KERNEL);
++	if (!req)
++		return NULL;
++	kref_get(&persist->ref);
++	refcount_set(&req->refs, commit ? 2 : 1);
++	init_completion(&req->done);
++	INIT_WORK(&req->work, bullhead_req_work);
++	req->persist = persist;
++	req->commit = commit;
++	req->phase = BULLHEAD_REQ_QUEUED;
++	return req;
++}
++
++static int bullhead_queue_load(struct bullhead_rtc_persist *persist)
++{
++	struct bullhead_persist_req *req;
++
++	if (atomic_cmpxchg(&persist->load_queued, 0, 1))
++		return 0;
++	req = bullhead_new_req(persist, false);
++	if (!req) {
++		atomic_set(&persist->load_queued, 0);
++		/*
++		 * Allocation failure is transient: keep the retry chain alive
++		 * for a live, unfrozen, unloaded handle instead of leaving a
++		 * stale fatal error from an earlier binding in place. Real
++		 * load errors are never rewritten here.
++		 */
++		spin_lock(&bullhead_state_lock);
++		if (bullhead_handle_live_locked(persist) && !bullhead_frozen &&
++		    bullhead_state == BULLHEAD_PERSIST_UNLOADED)
++			bullhead_last_load_error = -EAGAIN;
++		spin_unlock(&bullhead_state_lock);
++		return -ENOMEM;
++	}
++	if (!queue_work(bullhead_wq, &req->work)) {
++		atomic_set(&persist->load_queued, 0);
++		bullhead_req_put(req);
++		return -EALREADY;
++	}
++	return 0;
++}
++
++static void bullhead_schedule_root_retry(struct bullhead_rtc_persist *persist)
++{
++	bool drop_ref = false;
++
++	if (atomic_cmpxchg(&persist->retry_active, 0, 1))
++		return;
++	spin_lock(&bullhead_state_lock);
++	if (!bullhead_handle_live_locked(persist) || bullhead_frozen ||
++	    bullhead_state != BULLHEAD_PERSIST_UNLOADED) {
++		atomic_set(&persist->retry_active, 0);
++	} else {
++		persist->retry_delay = BULLHEAD_RTC_RETRY_INITIAL;
++		persist->exdev_retries = 0;
++		kref_get(&persist->ref);
++		if (!queue_delayed_work(bullhead_wq, &persist->root_retry_work,
++					persist->retry_delay)) {
++			atomic_set(&persist->retry_active, 0);
++			drop_ref = true;
++		}
++	}
++	spin_unlock(&bullhead_state_lock);
++	if (drop_ref)
++		kref_put(&persist->ref, bullhead_persist_release);
++}
++
++static void bullhead_root_retry_work(struct work_struct *work)
++{
++	struct delayed_work *dwork = to_delayed_work(work);
++	struct bullhead_rtc_persist *persist =
++		container_of(dwork, struct bullhead_rtc_persist, root_retry_work);
++	bool queue_load_temp_ref = false;
++	bool drop_ref = false;
++	unsigned long delay;
++
++	spin_lock(&bullhead_state_lock);
++	/*
++	 * cancel_delayed_work() never waits: true means a pending instance was
++	 * cancelled before the callback ran, false covers an executing or
++	 * already finished callback. This callback therefore owns the chain
++	 * reference queued for it. Rootfs transition can be late; wrong ext4
++	 * roots get a bounded recheck.
++	 */
++	if (bullhead_handle_live_locked(persist) && !bullhead_frozen &&
++	    bullhead_state == BULLHEAD_PERSIST_UNLOADED &&
++	    (bullhead_last_load_error == -EAGAIN ||
++	     (bullhead_last_load_error == -EXDEV &&
++	      persist->exdev_retries < BULLHEAD_RTC_EXDEV_RETRY_MAX))) {
++		/*
++		 * Take the temporary reference while the state lock still
++		 * guarantees this binding is live, then release it outside the
++		 * lock after the last use of the handle: the release callback
++		 * re-takes the state lock and must not run under it.
++		 */
++		kref_get(&persist->ref);
++		queue_load_temp_ref = true;
++		if (bullhead_last_load_error == -EXDEV)
++			persist->exdev_retries++;
++		delay = persist->retry_delay;
++		persist->retry_delay = min_t(unsigned long, delay * 2,
++					     BULLHEAD_RTC_RETRY_MAX);
++		if (!queue_delayed_work(bullhead_wq, &persist->root_retry_work,
++					delay)) {
++			atomic_set(&persist->retry_active, 0);
++			drop_ref = true;
++		}
++	} else {
++		atomic_set(&persist->retry_active, 0);
++		drop_ref = true;
++	}
++	spin_unlock(&bullhead_state_lock);
++
++	if (queue_load_temp_ref)
++		bullhead_queue_load(persist);
++	/* Last use of the handle: drop the temporary reference outside. */
++	if (queue_load_temp_ref)
++		kref_put(&persist->ref, bullhead_persist_release);
++	if (drop_ref)
++		kref_put(&persist->ref, bullhead_persist_release);
++}
++
++struct bullhead_rtc_persist *
++bullhead_rtc_persist_register(struct device *rtc_dev)
++{
++	struct bullhead_rtc_persist *persist;
++	int ret = 0;
++
++	if (!rtc_dev || !bullhead_wq)
++		return ERR_PTR(-ENODEV);
++	persist = kzalloc(sizeof(*persist), GFP_KERNEL);
++	if (!persist)
++		return ERR_PTR(-ENOMEM);
++	kref_init(&persist->ref);
++	atomic_set(&persist->load_queued, 0);
++	atomic_set(&persist->retry_active, 0);
++	persist->retry_delay = BULLHEAD_RTC_RETRY_INITIAL;
++	INIT_DELAYED_WORK(&persist->root_retry_work,
++			  bullhead_root_retry_work);
++	persist->rtc_dev = get_device(rtc_dev);
++	if (!persist->rtc_dev) {
++		kfree(persist);
++		return ERR_PTR(-ENODEV);
++	}
++
++	spin_lock(&bullhead_state_lock);
++	if (bullhead_active || bullhead_generation == U64_MAX) {
++		ret = bullhead_active ? -EBUSY : -EOVERFLOW;
++	} else {
++		bullhead_generation++;
++		persist->generation = bullhead_generation;
++		bullhead_active = persist;
++		if (!bullhead_latch_initialized) {
++			bullhead_latch_initialized = true;
++			bullhead_state = BULLHEAD_PERSIST_UNLOADED;
++		}
++	}
++	spin_unlock(&bullhead_state_lock);
++	if (ret) {
++		put_device(persist->rtc_dev);
++		kfree(persist);
++		return ERR_PTR(ret);
++	}
++	bullhead_queue_load(persist);
++	bullhead_schedule_root_retry(persist);
++	return persist;
++}
++EXPORT_SYMBOL_GPL(bullhead_rtc_persist_register);
++
++void bullhead_rtc_persist_unregister(struct bullhead_rtc_persist *persist)
++{
++	struct bullhead_persist_req *pending;
++
++	if (!persist)
++		return;
++	spin_lock(&bullhead_state_lock);
++	persist->dying = true;
++	pending = persist->commit_pending;
++	if (pending) {
++		pending->cancelled = true;
++		if (pending->phase >= BULLHEAD_REQ_WRITE_STARTED)
++			bullhead_freeze_locked();
++	}
++	spin_unlock(&bullhead_state_lock);
++	/*
++	 * cancel_delayed_work() returns true only when a pending instance was
++	 * cancelled before its callback ran, and it never waits; an executing
++	 * or finished callback returns false. Only the true case owns the
++	 * chain reference here. A blocked VFS worker keeps its own request
++	 * references, so unregister must not wait for it.
++	 */
++	if (cancel_delayed_work(&persist->root_retry_work)) {
++		atomic_set(&persist->retry_active, 0);
++		kref_put(&persist->ref, bullhead_persist_release);
++	}
++	kref_put(&persist->ref, bullhead_persist_release);
++}
++EXPORT_SYMBOL_GPL(bullhead_rtc_persist_unregister);
++
++int bullhead_rtc_persist_get(struct bullhead_rtc_persist *persist,
++			     struct bullhead_rtc_persist_record *record)
++{
++	bool revalidate = false;
++	int ret;
++
++	if (!persist || !record)
++		return -EINVAL;
++	spin_lock(&bullhead_state_lock);
++	if (!bullhead_handle_live_locked(persist))
++		ret = -ENODEV;
++	else if (bullhead_frozen)
++		ret = -EUCLEAN;
++	else if (bullhead_raw_invalid)
++		ret = -ENODATA;
++	else if (bullhead_state == BULLHEAD_PERSIST_READY) {
++		*record = bullhead_record;
++		ret = 0;
++	} else if (bullhead_state == BULLHEAD_PERSIST_UNCALIBRATED) {
++		ret = -ENODATA;
++	} else {
++		ret = bullhead_last_load_error ?: -EAGAIN;
++		revalidate = ret == -EAGAIN || ret == -EXDEV;
++	}
++	spin_unlock(&bullhead_state_lock);
++	if (revalidate) {
++		bullhead_queue_load(persist);
++		bullhead_schedule_root_retry(persist);
++	}
++	return ret;
++}
++EXPORT_SYMBOL_GPL(bullhead_rtc_persist_get);
++
++int bullhead_rtc_persist_mark_invalid(struct bullhead_rtc_persist *persist)
++{
++	int ret = 0;
++
++	if (!persist)
++		return -EINVAL;
++	spin_lock(&bullhead_state_lock);
++	if (!bullhead_handle_live_locked(persist)) {
++		ret = -ENODEV;
++	} else if (bullhead_frozen) {
++		ret = -EUCLEAN;
++	} else if (bullhead_state != BULLHEAD_PERSIST_READY) {
++		bullhead_freeze_locked();
++		ret = -EINVAL;
++	} else {
++		bullhead_raw_invalid = true;
++	}
++	spin_unlock(&bullhead_state_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(bullhead_rtc_persist_mark_invalid);
++
++int bullhead_rtc_persist_freeze(struct bullhead_rtc_persist *persist)
++{
++	int ret = 0;
++
++	if (!persist)
++		return -EINVAL;
++	spin_lock(&bullhead_state_lock);
++	if (!bullhead_handle_live_locked(persist))
++		ret = -ENODEV;
++	else
++		bullhead_freeze_locked();
++	spin_unlock(&bullhead_state_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(bullhead_rtc_persist_freeze);
++
++int bullhead_rtc_persist_commit(
++	struct bullhead_rtc_persist *persist,
++	const struct bullhead_rtc_persist_record *candidate)
++{
++	struct bullhead_persist_req *req;
++	long waited;
++	int ret;
++
++	if (!persist || !candidate || !bullhead_record_valid(candidate))
++		return -EINVAL;
++	req = bullhead_new_req(persist, true);
++	if (!req)
++		return -ENOMEM;
++	req->candidate = *candidate;
++	spin_lock(&bullhead_state_lock);
++	if (!bullhead_handle_live_locked(persist)) {
++		ret = -ENODEV;
++		goto reject;
++	}
++	if (bullhead_frozen) {
++		ret = -EUCLEAN;
++		goto reject;
++	}
++	if (bullhead_state == BULLHEAD_PERSIST_UNLOADED) {
++		ret = -EAGAIN;
++		goto reject_revalidate;
++	}
++	if (persist->commit_pending) {
++		ret = -EBUSY;
++		goto reject;
++	}
++	persist->commit_pending = req;
++	spin_unlock(&bullhead_state_lock);
++
++	if (!queue_work(bullhead_wq, &req->work)) {
++		spin_lock(&bullhead_state_lock);
++		if (persist->commit_pending == req)
++			persist->commit_pending = NULL;
++		spin_unlock(&bullhead_state_lock);
++		ret = -EALREADY;
++		bullhead_req_put(req);
++		bullhead_req_put(req);
++		return ret;
++	}
++
++	/* This bounds only the caller; a blocked VFS worker keeps its own refs. */
++	waited = wait_for_completion_timeout(&req->done,
++					    BULLHEAD_RTC_DIRSYNC_TIMEOUT);
++	if (!waited) {
++		spin_lock(&bullhead_state_lock);
++		if (req->phase == BULLHEAD_REQ_DONE) {
++			ret = req->result;
++		} else if (req->phase >= BULLHEAD_REQ_WRITE_STARTED) {
++			bullhead_freeze_locked();
++			req->cancelled = true;
++			ret = -EUCLEAN;
++		} else {
++			req->cancelled = true;
++			ret = -ETIMEDOUT;
++		}
++		spin_unlock(&bullhead_state_lock);
++		bullhead_req_put(req);
++		return ret;
++	}
++	ret = req->result;
++	bullhead_req_put(req);
++	return ret;
++
++reject_revalidate:
++	spin_unlock(&bullhead_state_lock);
++	bullhead_req_put(req);
++	bullhead_req_put(req);
++	bullhead_queue_load(persist);
++	bullhead_schedule_root_retry(persist);
++	return ret;
++reject:
++	spin_unlock(&bullhead_state_lock);
++	bullhead_req_put(req);
++	bullhead_req_put(req);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(bullhead_rtc_persist_commit);
++
++static int __init bullhead_rtc_persist_init(void)
++{
++	bullhead_wq = alloc_ordered_workqueue("bullhead-rtc-persist",
++						      WQ_MEM_RECLAIM);
++	return bullhead_wq ? 0 : -ENOMEM;
++}
++subsys_initcall(bullhead_rtc_persist_init);
++
++MODULE_DESCRIPTION("Bullhead RTC trusted xattr persistence backend");
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/bullhead_rtc_persist.h b/include/linux/bullhead_rtc_persist.h
+new file mode 100644
+index 000000000..d1d847915
+--- /dev/null
++++ b/include/linux/bullhead_rtc_persist.h
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_BULLHEAD_RTC_PERSIST_H
++#define _LINUX_BULLHEAD_RTC_PERSIST_H
++
++#include <linux/types.h>
++
++struct device;
++struct bullhead_rtc_persist;
++
++struct bullhead_rtc_persist_record {
++	s64 raw_anchor;
++	s64 offset;
++};
++
++/*
++ * Register one Bullhead RTC persistence instance. Returns an ERR_PTR() on
++ * failure. The caller owns the handle until unregister and should register
++ * its unregister action before registering the RTC class device.
++ */
++struct bullhead_rtc_persist *
++bullhead_rtc_persist_register(struct device *rtc_dev);
++void bullhead_rtc_persist_unregister(struct bullhead_rtc_persist *persist);
++
++/*
++ * Read and validate the fixed trusted xattr through the backend worker.
++ * Returns 0 with a valid record, -EAGAIN while PID 1's real root is not yet
++ * verified, -ENODATA only for a verified root with a confirmed missing xattr
++ * or a boot-latched raw-counter rollback, and -EUCLEAN for invalid data or a
++ * boot-latched uncertain state. Other VFS, capability, and LSM errors are
++ * returned unchanged.
++ */
++int bullhead_rtc_persist_get(struct bullhead_rtc_persist *persist,
++			     struct bullhead_rtc_persist_record *record);
++
++/*
++ * Latch a detected raw-counter rollback for this boot. Subsequent get calls
++ * return -ENODATA until a successful commit; FROZEN takes precedence.
++ */
++int bullhead_rtc_persist_mark_invalid(struct bullhead_rtc_persist *persist);
++
++/*
++ * Latch an uncertain raw hardware read for this boot. A live handle must
++ * return only after FROZEN has been synchronously latched; this never performs
++ * VFS, PMIC, or RTC operations and must not wait for backend work.
++ */
++int bullhead_rtc_persist_freeze(struct bullhead_rtc_persist *persist);
++
++/*
++ * Sleepable commit for the RTC .set_time path. The caller may hold RTC
++ * ops_lock; backend work must never call RTC operations or acquire that lock.
++ * Returns 0 only after the xattr and trusted-root directory fsync succeed.
++ */
++int bullhead_rtc_persist_commit(
++	struct bullhead_rtc_persist *persist,
++	const struct bullhead_rtc_persist_record *candidate);
++
++#endif /* _LINUX_BULLHEAD_RTC_PERSIST_H */
+-- 
+2.47.3

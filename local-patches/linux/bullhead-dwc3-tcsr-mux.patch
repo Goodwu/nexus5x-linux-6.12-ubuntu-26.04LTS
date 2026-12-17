@@ -1,0 +1,117 @@
+diff --git a/Documentation/devicetree/bindings/usb/qcom,dwc3.yaml b/Documentation/devicetree/bindings/usb/qcom,dwc3.yaml
+--- a/Documentation/devicetree/bindings/usb/qcom,dwc3.yaml
++++ b/Documentation/devicetree/bindings/usb/qcom,dwc3.yaml
+@@ -58,6 +58,13 @@ properties:
+   reg:
+     description: Offset and length of register set for QSCRATCH wrapper
+-    maxItems: 1
++    minItems: 1
++    maxItems: 2
++
++  reg-names:
++    description: Names for the QSCRATCH and optional Bullhead TCSR resources
++    items:
++      - const: qscratch
++      - const: tcsr
+ 
+   "#address-cells":
+     enum: [ 1, 2 ]
+@@ -159,6 +166,31 @@ required:
+   - interrupt-names
+ 
+ allOf:
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: qcom,msm8994-dwc3
++    then:
++      properties:
++        reg:
++          maxItems: 2
++    else:
++      properties:
++        reg:
++          maxItems: 1
++        reg-names: false
++
++  - if:
++      properties:
++        reg:
++          minItems: 2
++      required:
++        - reg
++    then:
++      required:
++        - reg-names
++
+   - if:
+       properties:
+         compatible:
+diff --git a/arch/arm64/boot/dts/qcom/bullhead-usb.dtsi b/arch/arm64/boot/dts/qcom/bullhead-usb.dtsi
+--- a/arch/arm64/boot/dts/qcom/bullhead-usb.dtsi
++++ b/arch/arm64/boot/dts/qcom/bullhead-usb.dtsi
+@@ -27,4 +27,7 @@
+ &usb3 {
++	reg = <0xf92f8800 0x400>, <0xfd4ab000 0x4>;
++	reg-names = "qscratch", "tcsr";
++
+ 	usb3_dwc3: usb@f9200000 {
+ 		dr_mode = "otg";
+ 		usb-role-switch;
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -700,6 +700,41 @@ static int dwc3_qcom_clk_init(struct dwc3_qcom *qcom, int count)
+ 	return 0;
+ }
+ 
++/* Route Bullhead USB2 through DWC3 when an explicit TCSR resource is given. */
++static int dwc3_qcom_bullhead_usb2_mux_init(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct resource *res;
++	void __iomem *mux;
++	u32 value;
++
++	if (!of_machine_is_compatible("lg,bullhead") ||
++	    !of_device_is_compatible(dev->of_node, "qcom,msm8994-dwc3"))
++		return 0;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "tcsr");
++	if (!res)
++		return 0;
++
++	if (resource_size(res) != sizeof(u32))
++		return dev_err_probe(dev, -EINVAL,
++				     "invalid TCSR USB2 mux resource size\n");
++
++	mux = devm_ioremap_resource(dev, res);
++	if (IS_ERR(mux))
++		return dev_err_probe(dev, PTR_ERR(mux),
++				     "failed to map TCSR USB2 mux resource\n");
++
++	value = readl(mux);
++	writel(value | BIT(0), mux);
++	value = readl(mux);
++	if (!(value & BIT(0)))
++		return dev_err_probe(dev, -EIO,
++				     "TCSR USB2 mux readback did not select DWC3\n");
++
++	return 0;
++}
++
+ static int dwc3_qcom_of_register_core(struct platform_device *pdev)
+ {
+ 	struct dwc3_qcom	*qcom = platform_get_drvdata(pdev);
+@@ -778,6 +813,10 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 		goto clk_disable;
+ 	}
+ 
++	ret = dwc3_qcom_bullhead_usb2_mux_init(pdev);
++	if (ret)
++		goto clk_disable;
++
+ 	ret = dwc3_qcom_setup_irq(pdev);
+ 	if (ret) {
+ 		dev_err(dev, "failed to setup IRQs, err=%d\n", ret);
