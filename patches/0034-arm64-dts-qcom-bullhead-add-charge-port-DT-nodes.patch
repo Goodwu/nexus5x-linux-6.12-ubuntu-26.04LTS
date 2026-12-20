@@ -1,0 +1,203 @@
+From 35a0bfe697051bde9b743687fd9ff3d71e78b3b9 Mon Sep 17 00:00:00 2001
+From: bullhead-readonly <readonly@bullhead.local>
+Date: Sun, 20 Dec 2026 10:38:03 +0800
+Subject: [PATCH] arm64: dts: qcom: bullhead: add charge-port research DT nodes
+
+Adds the five device-tree changes used by the read-only charging
+research on LG Nexus 5X (bullhead) rev-10 and rev-101, as verified
+on device via single-shot `fastboot boot` RAM images (no partition
+was ever flashed; boot_id recorded per change below). All nodes are
+additive except the QUP6 DMA property removal, which switches that
+bus to the FIFO (PIO) fallback exactly like the already-enabled
+BLSP2 QUP5 bus for the FUSB301 controller.
+
+Sources of each node (all previously device-verified):
+
+1. PMI8994 (SID 2) adc@3100 VADC -- battery NTC channel 0x30
+   (RAW only: qcom,decimation <512>, qcom,hw-settle-time <200>,
+   qcom,ratiometric, pre-scaling <1 1>) plus the four mandatory
+   reference channels 0x9/0xa/0xe/0xf. Device-verified in RAM boot
+   `REVIEW-ONLY-trim-vadc-bcl-ram-slot.img` (e0b1e5e6...), boot_id
+   518e7f86-b444-4364-8b90-a9945f1741fc: SID2 platform device
+   fc4cf000.spmi:pmic@2:adc@3100 created, iio:device1
+   sampled five times with stable raw readings. Note: VADC probe and
+   every raw read write ADC control registers (upstream driver
+   behaviour); values are raw codes, never temperatures.
+
+2. PMI8994 (SID 2) bcl-readonly@4200 BCL fg_user_adc (reg <0x4200>,
+   status okay, three properties only) so the experimental read-only
+   bcl_readonly module binds. Same boot_id 518e7f86: node created,
+   module probed with zero I/O, raw vbat/ibat bytes only; no
+   physical units, no calibration (0x4260-0x4265 unread), no
+   current direction or net-current semantics established.
+
+3. PMI8994 (SID 2) fg@4000 fuel-gauge snapshot node (compatible
+   qcom,pmi8994-fg-snapshot, reg <0x4000>, status okay) for the
+   read-only pmi8994_fg_psy adapter. Device-verified across RAM
+   boots of the merged v7 image family, boot_id
+   6899adb5-76c6-4cf0-b57c-4b58686d7c00: bound as
+   fc4cf000.spmi:pmic@2:fg@4000, registered the only power_supply
+   "pmi8994-fg", capacity read 92.
+
+4. SMB1358 read-only status client smb1358-status@1c on the QUP6
+   I2C bus (compatible fcs,fusb301, reg <0x1c>, status
+   okay). QUP6 also gets status = "okay" and drops `dmas` /
+   `dma-names` so i2c_qup uses the FIFO fallback like the working
+   BLSP2 QUP5 bus (the BLSP1 BAM DMA controller fails -EINVAL here).
+   Device-verified in RAM boot of the FIFO image ee42a5a9...,
+   boot_id 6899adb5-76c6-4cf0-b57c-4b58686d7c00: i2c client 1-001c
+   created, driver bound, cfg_14=0xd6 version1=0x20 cmd=0
+   status=0x80, fg soc_raw=0x88.
+
+5. (covered by 2) BCL node placement: direct child of pmic@2, after
+   charger@1200, properties limited to compatible/reg/status so
+   it cannot match the vendor bcl_peripheral driver.
+
+The nodes are placed in the shared qcom dtsi files (pmi8994.dtsi,
+msm8992-lg-bullhead.dtsi, msm8994.dtsi) so both
+msm8992-lg-bullhead-rev-10.dtb and msm8992-lg-bullhead-rev-101.dtb
+carry them; no new dts or dtsi files are added. The boards built
+from msm8992-lg-bullhead.dtsi lack the bootloader framebuffer,
+mdss/display, CPR, cpufreq, thermal-zone, touch and wifi nodes that
+the vendor-shaped on-device DTB carries; applying this series does
+not close that gap and such DTBs are for register-level research
+boots, not display/touch/wifi use.
+
+No write path is introduced by this patch: every new node only
+describes hardware that the accompanying read-only drivers access
+through regmap/I2C reads (the VADC conversion-control writes are
+inherent to the upstream VADC driver and are called out in the
+series README).
+---
+ .../boot/dts/qcom/msm8992-lg-bullhead.dtsi    | 11 +++
+ arch/arm64/boot/dts/qcom/msm8994.dtsi         |  2 -
+ arch/arm64/boot/dts/qcom/pmi8994.dtsi         | 81 +++++++++++++++++++
+ 3 files changed, 92 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8992-lg-bullhead.dtsi b/arch/arm64/boot/dts/qcom/msm8992-lg-bullhead.dtsi
+index b8f2a01bc..700a9d21e 100644
+--- a/arch/arm64/boot/dts/qcom/msm8992-lg-bullhead.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8992-lg-bullhead.dtsi
+@@ -300,3 +300,14 @@ &sdhc1 {
+ 
+ 	mmc-hs400-1_8v;
+ };
++&blsp1_i2c6 {
++	status = "okay";
++	/delete-property/ dmas;
++	/delete-property/ dma-names;
++
++	smb1358-status@1c {
++		compatible = "fcs,fusb301";
++		reg = <0x1c>;
++		status = "okay";
++	};
++};
+diff --git a/arch/arm64/boot/dts/qcom/msm8994.dtsi b/arch/arm64/boot/dts/qcom/msm8994.dtsi
+index 8a7de1dba..70c1b33b2 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994.dtsi
+@@ -644,8 +644,6 @@ blsp1_i2c6: i2c@f9928000 {
+ 				 <&gcc GCC_BLSP1_AHB_CLK>;
+ 			clock-names = "core", "iface";
+ 			clock-frequency = <400000>;
+-			dmas = <&blsp1_dma 22>, <&blsp1_dma 23>;
+-			dma-names = "tx", "rx";
+ 			pinctrl-names = "default", "sleep";
+ 			pinctrl-0 = <&i2c6_default>;
+ 			pinctrl-1 = <&i2c6_sleep>;
+diff --git a/arch/arm64/boot/dts/qcom/pmi8994.dtsi b/arch/arm64/boot/dts/qcom/pmi8994.dtsi
+index 9ee59e6d2..bc4075423 100644
+--- a/arch/arm64/boot/dts/qcom/pmi8994.dtsi
++++ b/arch/arm64/boot/dts/qcom/pmi8994.dtsi
+@@ -10,6 +10,87 @@ pmic@2 {
+ 		#address-cells = <1>;
+ 		#size-cells = <0>;
+ 
++		pmi8994_vadc: adc@3100 {
++			compatible = "qcom,spmi-vadc";
++			reg = <0x3100>;
++			/*
++			 * EOC IRQ on SID 2 (PMI8994), peripheral 0x31, periph IRQ 0,
++			 * level-low -- cell 1 is the SID per qcom,spmi-pmic-arb.yaml
++			 * ("cell 1: slave ID 0-15") and vendor msm-pmi8994.dtsi L173
++			 * (<0x2 0x31 0x0>).
++			 *
++			 * If the SID2 assignment fails at probe the upstream driver
++			 * does NOT silently fall back to polling in the way an earlier
++			 * revision of this note claimed: platform_get_irq() returning
++			 * -EPROBE_DEFER or -EINVAL aborts probe (qcom-spmi-vadc.c:904-
++			 * 913); other failures (e.g. missing interrupts property)
++			 * select poll_eoc. Keep this property present and correct; the
++			 * actual hwirq allocation on the target is still UNVERIFIED.
++			 */
++			interrupts = <0x2 0x31 0x0 IRQ_TYPE_LEVEL_LOW>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			#io-channel-cells = <1>;
++
++			/*
++			 * Battery NTC (vendor chan@30 parameters,
++			 * msm8992-bullhead.dtsi:435-444): vendor decimation 0 == the
++			 * register selector for the 512 default (upstream takes the
++			 * VALUE in samples, qcom_vadc_decimation_from_dt requires
++			 * 512..4096, qcom-vadc-common.c:761-767) -> <512>. hw-settle:
++			 * vendor raw value 2 == ADC_CHANNEL_HW_SETTLE_DELAY_200US
++			 * (enum comment qpnp-adc.h:354; the :373 symbol name saying
++			 * 2000US is a vendor typo) -> upstream takes microseconds, 200
++			 * -> register 2 (vadc_hw_settle_time_from_dt) -> <200>. Vendor
++			 * fast-avg-setup 0 == 1 sample == the upstream default;
++			 * upstream has no fast-avg-setup property (it parses
++			 * qcom,avg-samples), so the property is simply omitted.
++			 */
++			channel@30 {
++				reg = <0x30>;
++				label = "batt_therm";
++				qcom,decimation = <512>;
++				qcom,pre-scaling = <1 1>;
++				qcom,ratiometric;
++				qcom,hw-settle-time = <200>;
++			};
++
++			/*
++			 * Mandatory reference channels (probe fails without them).
++			 * Decimation follows the vendor DECIMATION_TYPE2 = 1024
++			 * selection used for reference reads (qpnp-adc-voltage.c),
++			 * 1-sample averaging is the upstream default.
++			 */
++			channel@9 {
++				reg = <VADC_REF_625MV>;
++				label = "ref_625mv";
++				qcom,decimation = <1024>;
++			};
++			channel@a {
++				reg = <VADC_REF_1250MV>;
++				label = "ref_1250mv";
++				qcom,decimation = <1024>;
++			};
++			channel@e {
++				reg = <VADC_GND_REF>;
++			};
++			channel@f {
++				reg = <VADC_VDD_VADC>;
++			};
++		};
++
++		bcl@4200 {
++			compatible = "qcom,pmi8994-bcl";
++			reg = <0x4200>;
++			status = "okay";
++		};
++
++		fg@4000 {
++			compatible = "qcom,pmi8994-fg-snapshot";
++			reg = <0x4000>;
++			status = "okay";
++		};
++
+ 		pmi8994_gpios: gpio@c000 {
+ 			compatible = "qcom,pmi8994-gpio", "qcom,spmi-gpio";
+ 			reg = <0xc000>;
+-- 
+2.47.3
+

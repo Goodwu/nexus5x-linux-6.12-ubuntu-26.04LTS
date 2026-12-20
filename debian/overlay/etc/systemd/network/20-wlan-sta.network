@@ -1,0 +1,14 @@
+# Wi-Fi STA (client) configuration for wlp1s0.
+# This file contains no credentials; they live in wpa_supplicant-wlp1s0.conf.
+# Enable order: install wpasupplicant, fill in the wpa template, then create the
+# wpa_supplicant@wlp1s0.service enable symlink yourself (see docs/USAGE.md).
+[Match]
+Name=wlp1s0
+
+[Network]
+DHCP=yes
+IPv6AcceptRA=no
+LinkLocalAddressing=no
+
+[DHCP]
+RouteMetric=600

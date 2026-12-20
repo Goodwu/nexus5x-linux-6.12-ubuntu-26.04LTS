@@ -1,0 +1,715 @@
+From 64b547f0a31bfb8c3808629b20313133ffff692d Mon Sep 17 00:00:00 2001
+From: Bullhead RTC contributors <bullhead-rtc@localhost>
+Date: Fri, 18 Dec 2026 02:38:12 +0800
+Subject: [PATCH 3/3] rtc: pm8xxx: restore Bullhead wall clock from persisted
+ RTC
+
+Add an opt-in, kernel-only one-shot wall-clock restore for Bullhead.
+After the first valid trusted-xattr record has been loaded, the driver
+waits for the configured Debian PID 1 bootstrap epoch and claims the
+one-shot before reading virtual RTC time. It advances the wall clock
+at most once only when the candidate is strictly more than two seconds
+ahead, within the configured absolute UTC bounds and the boot-time
+window. A rejected or failed attempt never sets the clock.
+
+The timekeeper compares and updates under timekeeper_lock. Any
+successful explicit wall-clock write or non-read-only adjtimex write
+supersedes the restore; the observed PID 1 bootstrap floor is narrowly
+exempt. This changes neither the RTC class HCTOSYS path nor the RTC
+read/write or offset persistence interface, and adds no user-space
+component.
+
+The feature depends on RTC_DRV_PM8XXX_BULLHEAD_PERSIST and defaults to
+n. Its observed-image defaults are bootstrap epoch 1776109085, minimum
+UTC 1735689600, maximum UTC 1807731485 and a 120 second window measured
+from timekeeping initialization. An image or root policy change requires
+reconfirming these inputs. With the default upper bound, automatic
+restore fails closed after 2027-04-14 19:38:05 UTC; ordinary RTC access
+and persistence remain available.
+
+CRC-valid records are not authenticated. A privileged writer on the
+trusted root can forge one, and the configured forward horizon bounds
+that exposure. The one-shot does not promise restoration for changed
+root images, suspend, power loss, or a delayed ready path.
+---
+ drivers/rtc/Kconfig                  |  58 +++++++++++
+ drivers/rtc/bullhead-rtc-persist.c   | 110 ++++++++++++++++++++
+ drivers/rtc/rtc-pm8xxx.c             | 130 ++++++++++++++++++++++++
+ include/linux/bullhead_rtc_persist.h |  30 ++++++
+ include/linux/timekeeping.h          |   5 +
+ kernel/time/timekeeping.c            | 145 +++++++++++++++++++++++++++
+ 6 files changed, 478 insertions(+)
+
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+index 12a06b253..2102207bd 100644
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -1803,6 +1803,64 @@ config RTC_BULLHEAD_PERSIST_FS_UUID
+ 	  Empty or invalid values fail closed before any xattr access. Historical
+ 	  UUIDs are not defaults and must be re-confirmed before device use.
+ # end bullhead RTC persist
++
++config RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	bool "Bullhead restore wall clock from persisted RTC"
++	depends on RTC_DRV_PM8XXX_BULLHEAD_PERSIST
++	default n
++	help
++	  After the first valid RTC offset record is loaded from the verified
++	  userdata root, allow one kernel-only wall-clock advance. The timekeeper
++	  compares and updates under its lock; any successful explicit wall-clock
++	  update supersedes this restore. This does not change RTC_HCTOSYS,
++	  RTC_HCTOSYS_DEVICE, or RTC_SYSTOHC.
++
++config RTC_BULLHEAD_HCTOSYS_BOOTSTRAP_EPOCH
++	int "Observed Debian PID 1 bootstrap epoch"
++	depends on RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	range 1 2147483647
++	default 1776109085
++	help
++	  The one-shot waits until realtime reaches this independently selected
++	  Debian bootstrap epoch. The default is the observed systemd PID 1 set
++	  of 2026-04-13 19:38:05 UTC. Only PID 1 setting a pre-floor clock to this
++	  exact second is exempt from superseding RTC restore, within the boot
++	  window. Reconfirm the value and PID 1 behavior for a changed root image.
++	  It is a lower gate, not a candidate-relative future limit.
++
++config RTC_BULLHEAD_HCTOSYS_MIN_UTC
++	int "Minimum accepted persisted UTC epoch"
++	depends on RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	range 1 2147483647
++	default 1735689600
++	help
++	  Reject RTC candidates before 2025-01-01 UTC. This is a fixed lower
++	  bound independent of the current wall clock or the candidate.
++
++config RTC_BULLHEAD_HCTOSYS_MAX_UTC
++	int "Maximum accepted persisted UTC epoch"
++	depends on RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	range 1 2147483647
++	default 1807731485
++	help
++	  Reject candidates after this independently configured absolute epoch.
++	  The default is 366 days after the observed bootstrap epoch, matching
++	  the original bounded-forward proposal even when wall time starts at zero.
++	  Set it to a later epoch to keep years-old images usable, accepting the
++	  correspondingly wider worsening if a CRC-valid record is forged. With
++	  the default this automatic restore becomes inapplicable after
++	  2027-04-14 19:38:05 UTC (fail closed; it will not guess a wall clock).
++
++config RTC_BULLHEAD_HCTOSYS_WINDOW_SECONDS
++	int "Maximum uptime for automatic RTC wall-clock restore"
++	depends on RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	range 1 600
++	default 120
++	help
++	  Measured from kernel timekeeping initialization, not from READY.
++	  After this many boot-seconds the one-shot cancels and never sets the
++	  wall clock. This bounds late restorations even if a backend read or
++	  workqueue scheduling is delayed.
+ config RTC_DRV_TEGRA
+ 	tristate "NVIDIA Tegra Internal RTC driver"
+ 	depends on ARCH_TEGRA || COMPILE_TEST
+diff --git a/drivers/rtc/bullhead-rtc-persist.c b/drivers/rtc/bullhead-rtc-persist.c
+index b1d162de5..fb7eb5175 100644
+--- a/drivers/rtc/bullhead-rtc-persist.c
++++ b/drivers/rtc/bullhead-rtc-persist.c
+@@ -86,6 +86,10 @@ struct bullhead_persist_req;
+ struct bullhead_rtc_persist {
+ 	struct kref ref;
+ 	struct device *rtc_dev;
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	bullhead_rtc_ready_fn ready_fn;
++	void *ready_ctx;
++#endif
+ 	u64 generation;
+ 	bool dying;
+ 	atomic_t load_queued;
+@@ -115,6 +119,9 @@ static u64 bullhead_generation;
+ static bool bullhead_latch_initialized;
+ static bool bullhead_frozen;
+ static bool bullhead_raw_invalid;
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++static bool bullhead_hctosys_eligible;
++#endif
+ static enum bullhead_persist_state bullhead_state;
+ static struct bullhead_rtc_persist_record bullhead_record;
+ static int bullhead_last_load_error = -EAGAIN;
+@@ -315,6 +322,9 @@ static void bullhead_freeze_locked(void)
+ {
+ 	bullhead_frozen = true;
+ 	bullhead_raw_invalid = false;
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	bullhead_hctosys_eligible = false;
++#endif
+ }
+ 
+ static void bullhead_load_work(struct work_struct *work);
+@@ -409,6 +419,12 @@ static void bullhead_load_work(struct work_struct *work)
+ 		bullhead_record = record;
+ 		bullhead_state = BULLHEAD_PERSIST_READY;
+ 		bullhead_last_load_error = 0;
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++		bullhead_hctosys_eligible = true;
++		/* The notifier must only enqueue work; see the API contract. */
++		if (persist->ready_fn)
++			persist->ready_fn(persist->ready_ctx);
++#endif
+ 	} else if (ret == -ENODATA) {
+ 		bullhead_state = BULLHEAD_PERSIST_UNCALIBRATED;
+ 		bullhead_raw_invalid = false;
+@@ -773,6 +789,11 @@ void bullhead_rtc_persist_unregister(struct bullhead_rtc_persist *persist)
+ 		return;
+ 	spin_lock(&bullhead_state_lock);
+ 	persist->dying = true;
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	persist->ready_fn = NULL;
++	persist->ready_ctx = NULL;
++	bullhead_hctosys_eligible = false;
++#endif
+ 	pending = persist->commit_pending;
+ 	if (pending) {
+ 		pending->cancelled = true;
+@@ -791,6 +812,7 @@ void bullhead_rtc_persist_unregister(struct bullhead_rtc_persist *persist)
+ 		atomic_set(&persist->retry_active, 0);
+ 		kref_put(&persist->ref, bullhead_persist_release);
+ 	}
++	/* The binding reference keeps @persist alive through cancellation. */
+ 	kref_put(&persist->ref, bullhead_persist_release);
+ }
+ EXPORT_SYMBOL_GPL(bullhead_rtc_persist_unregister);
+@@ -828,6 +850,87 @@ int bullhead_rtc_persist_get(struct bullhead_rtc_persist *persist,
+ }
+ EXPORT_SYMBOL_GPL(bullhead_rtc_persist_get);
+ 
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++int bullhead_rtc_persist_hctosys_claim(
++	struct bullhead_rtc_persist *persist,
++	struct bullhead_rtc_persist_record *record)
++{
++	int ret;
++
++	if (!persist || !record)
++		return -EINVAL;
++	spin_lock(&bullhead_state_lock);
++	if (!bullhead_handle_live_locked(persist))
++		ret = -ENODEV;
++	else if (bullhead_frozen)
++		ret = -EUCLEAN;
++	else if (bullhead_raw_invalid)
++		ret = -ENODATA;
++	else if (bullhead_state != BULLHEAD_PERSIST_READY)
++		ret = bullhead_state == BULLHEAD_PERSIST_UNLOADED ?
++			-EAGAIN : -ENODATA;
++	else if (persist->commit_pending)
++		ret = -EBUSY;
++	else if (!bullhead_hctosys_eligible)
++		ret = -EALREADY;
++	else {
++		*record = bullhead_record;
++		bullhead_hctosys_eligible = false;
++		ret = 0;
++	}
++	spin_unlock(&bullhead_state_lock);
++	return ret;
++}
++
++void bullhead_rtc_persist_hctosys_cancel(
++	struct bullhead_rtc_persist *persist)
++{
++	if (!persist)
++		return;
++	spin_lock(&bullhead_state_lock);
++	if (bullhead_handle_live_locked(persist))
++		bullhead_hctosys_eligible = false;
++	spin_unlock(&bullhead_state_lock);
++}
++
++int bullhead_rtc_persist_set_ready_notify(
++	struct bullhead_rtc_persist *persist,
++	bullhead_rtc_ready_fn fn, void *ctx)
++{
++	int ret = 0;
++
++	if (!persist || !fn)
++		return -EINVAL;
++	spin_lock(&bullhead_state_lock);
++	if (!bullhead_handle_live_locked(persist))
++		ret = -ENODEV;
++	else if (persist->ready_fn)
++		ret = -EBUSY;
++	else {
++		persist->ready_fn = fn;
++		persist->ready_ctx = ctx;
++		if (bullhead_hctosys_eligible)
++			fn(ctx);
++	}
++	spin_unlock(&bullhead_state_lock);
++	return ret;
++}
++
++void bullhead_rtc_persist_clear_ready_notify(
++	struct bullhead_rtc_persist *persist,
++	bullhead_rtc_ready_fn fn, void *ctx)
++{
++	if (!persist)
++		return;
++	spin_lock(&bullhead_state_lock);
++	if (persist->ready_fn == fn && persist->ready_ctx == ctx) {
++		persist->ready_fn = NULL;
++		persist->ready_ctx = NULL;
++	}
++	spin_unlock(&bullhead_state_lock);
++}
++#endif
++
+ int bullhead_rtc_persist_mark_invalid(struct bullhead_rtc_persist *persist)
+ {
+ 	int ret = 0;
+@@ -844,6 +947,9 @@ int bullhead_rtc_persist_mark_invalid(struct bullhead_rtc_persist *persist)
+ 		ret = -EINVAL;
+ 	} else {
+ 		bullhead_raw_invalid = true;
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++		bullhead_hctosys_eligible = false;
++#endif
+ 	}
+ 	spin_unlock(&bullhead_state_lock);
+ 	return ret;
+@@ -898,6 +1004,10 @@ int bullhead_rtc_persist_commit(
+ 		goto reject;
+ 	}
+ 	persist->commit_pending = req;
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	/* A SET request supersedes boot restoration, even if it later fails. */
++	bullhead_hctosys_eligible = false;
++#endif
+ 	spin_unlock(&bullhead_state_lock);
+ 
+ 	if (!queue_work(bullhead_wq, &req->work)) {
+diff --git a/drivers/rtc/rtc-pm8xxx.c b/drivers/rtc/rtc-pm8xxx.c
+index 8d5b02b19..f5dc081cd 100644
+--- a/drivers/rtc/rtc-pm8xxx.c
++++ b/drivers/rtc/rtc-pm8xxx.c
+@@ -18,6 +18,9 @@
+ #include <linux/regmap.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
++#include <linux/jiffies.h>
++#include <linux/timekeeping.h>
++#include <linux/workqueue.h>
+ 
+ #if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
+ #include <linux/bullhead_rtc_persist.h>
+@@ -72,6 +75,10 @@ struct pm8xxx_rtc {
+ 	struct nvmem_cell *nvmem_cell;
+ #if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
+ 	struct bullhead_rtc_persist *persist;
++#endif
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	struct delayed_work hctosys_work;
++	bool hctosys_stopping;
+ #endif
+ 	u32 offset;
+ };
+@@ -301,6 +308,113 @@ static int pm8xxx_rtc_read_virtual_time(struct pm8xxx_rtc *rtc_dd,
+ }
+ #endif
+ 
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++#define BULLHEAD_HCTOSYS_RETRY		msecs_to_jiffies(1000)
++
++/* Called with rtc_dd->rtc->ops_lock held; does not schedule retries itself. */
++static int pm8xxx_rtc_hctosys_try_locked(struct pm8xxx_rtc *rtc_dd)
++{
++	struct bullhead_rtc_persist_record record;
++	struct rtc_time tm;
++	struct timespec64 candidate;
++	int rc;
++
++	rc = bullhead_rtc_hctosys_wait();
++	if (rc == -EAGAIN)
++		return rc;
++	if (rc) {
++		bullhead_rtc_persist_hctosys_cancel(rtc_dd->persist);
++		return rc;
++	}
++
++	/* Claim before the PMIC read: a queued SET has already revoked eligibility. */
++	rc = bullhead_rtc_persist_hctosys_claim(rtc_dd->persist, &record);
++	if (rc) {
++		bullhead_rtc_persist_hctosys_cancel(rtc_dd->persist);
++		return rc;
++	}
++	rc = pm8xxx_rtc_read_virtual_time(rtc_dd, &tm);
++	if (rc) {
++		bullhead_rtc_persist_hctosys_cancel(rtc_dd->persist);
++		return rc;
++	}
++	candidate.tv_sec = rtc_tm_to_time64(&tm);
++	candidate.tv_nsec = 0;
++	if (candidate.tv_sec < record.raw_anchor + record.offset ||
++	    candidate.tv_sec > U32_MAX)
++		return -EUCLEAN;
++	rc = bullhead_rtc_hctosys_set_if_forward(&candidate);
++	if (rc)
++		bullhead_rtc_persist_hctosys_cancel(rtc_dd->persist);
++	return rc;
++}
++
++static void pm8xxx_rtc_hctosys_work(struct work_struct *work)
++{
++	struct pm8xxx_rtc *rtc_dd = container_of(to_delayed_work(work),
++							 struct pm8xxx_rtc,
++							 hctosys_work);
++	int rc;
++
++	if (READ_ONCE(rtc_dd->hctosys_stopping))
++		return;
++
++	/* RTC core SET/READ and this one-shot share the RTC ops lock. */
++	rtc_lock(rtc_dd->rtc);
++	rc = pm8xxx_rtc_hctosys_try_locked(rtc_dd);
++	rtc_unlock(rtc_dd->rtc);
++
++	if (rc == -EAGAIN) {
++		if (READ_ONCE(rtc_dd->hctosys_stopping))
++			bullhead_rtc_persist_hctosys_cancel(rtc_dd->persist);
++		else
++			schedule_delayed_work(&rtc_dd->hctosys_work,
++					      BULLHEAD_HCTOSYS_RETRY);
++		return;
++	}
++	switch (rc) {
++	case 0:
++		dev_info(rtc_dd->dev, "hctosys: wall clock advanced from persisted RTC\n");
++		break;
++	case -ECANCELED:
++		dev_info(rtc_dd->dev, "hctosys: skipped after explicit clock update\n");
++		break;
++	case -ETIMEDOUT:
++		dev_info(rtc_dd->dev, "hctosys: skipped after boot restore window\n");
++		break;
++	case -ETIME:
++		dev_info(rtc_dd->dev, "hctosys: skipped, RTC not more than 2s ahead\n");
++		break;
++	case -EAGAIN:
++		dev_info(rtc_dd->dev, "hctosys: skipped before independent boot floor\n");
++		break;
++	default:
++		dev_info(rtc_dd->dev, "hctosys: skipped, result %d\n", rc);
++	}
++}
++
++static void pm8xxx_rtc_hctosys_ready(void *ctx)
++{
++	struct pm8xxx_rtc *rtc_dd = ctx;
++
++	if (READ_ONCE(rtc_dd->hctosys_stopping))
++		return;
++	schedule_delayed_work(&rtc_dd->hctosys_work, 0);
++}
++
++static void pm8xxx_rtc_persist_stop_action(void *data)
++{
++	struct pm8xxx_rtc *rtc_dd = data;
++
++	WRITE_ONCE(rtc_dd->hctosys_stopping, true);
++	bullhead_rtc_persist_clear_ready_notify(rtc_dd->persist,
++						pm8xxx_rtc_hctosys_ready,
++						rtc_dd);
++	cancel_delayed_work_sync(&rtc_dd->hctosys_work);
++	bullhead_rtc_persist_hctosys_cancel(rtc_dd->persist);
++}
++#endif
++
+ #if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
+ static int pm8xxx_rtc_set_virtual_time(struct pm8xxx_rtc *rtc_dd,
+ 				       struct rtc_time *tm)
+@@ -669,6 +783,9 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
+ 	rtc_dd->regs = match->data;
+ 	rtc_dd->dev = &pdev->dev;
+ #if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	INIT_DELAYED_WORK(&rtc_dd->hctosys_work, pm8xxx_rtc_hctosys_work);
++#endif
+ 	rtc_dd->persist = bullhead_rtc_persist_register(&pdev->dev);
+ 	if (IS_ERR(rtc_dd->persist))
+ 		return PTR_ERR(rtc_dd->persist);
+@@ -737,6 +854,19 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
+ 	if (rc)
+ 		return rc;
+ 
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	/* Added after class registration: it drains before class teardown. */
++	rc = devm_add_action_or_reset(&pdev->dev,
++				      pm8xxx_rtc_persist_stop_action, rtc_dd);
++	if (rc)
++		return rc;
++	rc = bullhead_rtc_persist_set_ready_notify(rtc_dd->persist,
++						   pm8xxx_rtc_hctosys_ready,
++						   rtc_dd);
++	if (rc)
++		return rc;
++#endif
++
+ #if !IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
+ 	rc = dev_pm_set_wake_irq(&pdev->dev, rtc_dd->alarm_irq);
+ 	if (rc)
+diff --git a/include/linux/bullhead_rtc_persist.h b/include/linux/bullhead_rtc_persist.h
+index d1d847915..f9a15c1f9 100644
+--- a/include/linux/bullhead_rtc_persist.h
++++ b/include/linux/bullhead_rtc_persist.h
+@@ -12,6 +12,10 @@ struct bullhead_rtc_persist_record {
+ 	s64 offset;
+ };
+ 
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++typedef void (*bullhead_rtc_ready_fn)(void *ctx);
++#endif
++
+ /*
+  * Register one Bullhead RTC persistence instance. Returns an ERR_PTR() on
+  * failure. The caller owns the handle until unregister and should register
+@@ -32,6 +36,32 @@ void bullhead_rtc_persist_unregister(struct bullhead_rtc_persist *persist);
+ int bullhead_rtc_persist_get(struct bullhead_rtc_persist *persist,
+ 			     struct bullhead_rtc_persist_record *record);
+ 
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++/*
++ * HCTOSYS is eligible only for the first record loaded from disk this boot.
++ * A successful SET request revokes eligibility before its work is queued.
++ * claim() consumes eligibility once and returns the loaded record only while
++ * the handle is live, READY, unfrozen, valid, and has no pending commit.
++ */
++int bullhead_rtc_persist_hctosys_claim(
++	struct bullhead_rtc_persist *persist,
++	struct bullhead_rtc_persist_record *record);
++void bullhead_rtc_persist_hctosys_cancel(
++	struct bullhead_rtc_persist *persist);
++
++/*
++ * Install a notification for disk-load READY only. The callback runs under
++ * the backend state spinlock and must only enqueue work. Clearing the callback
++ * under that same lock, then draining the work, makes ctx teardown safe.
++ */
++int bullhead_rtc_persist_set_ready_notify(
++	struct bullhead_rtc_persist *persist,
++	bullhead_rtc_ready_fn fn, void *ctx);
++void bullhead_rtc_persist_clear_ready_notify(
++	struct bullhead_rtc_persist *persist,
++	bullhead_rtc_ready_fn fn, void *ctx);
++#endif
++
+ /*
+  * Latch a detected raw-counter rollback for this boot. Subsequent get calls
+  * return -ENODATA until a successful commit; FROZEN takes precedence.
+diff --git a/include/linux/timekeeping.h b/include/linux/timekeeping.h
+index fc12a9ba2..fcd212a9e 100644
+--- a/include/linux/timekeeping.h
++++ b/include/linux/timekeeping.h
+@@ -21,6 +21,11 @@ extern int do_settimeofday64(const struct timespec64 *ts);
+ extern int do_sys_settimeofday64(const struct timespec64 *tv,
+ 				 const struct timezone *tz);
+ 
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++int bullhead_rtc_hctosys_wait(void);
++int bullhead_rtc_hctosys_set_if_forward(const struct timespec64 *ts);
++#endif
++
+ /*
+  * ktime_get() family - read the current time in a multitude of ways.
+  *
+diff --git a/kernel/time/timekeeping.c b/kernel/time/timekeeping.c
+index 4d8927aec..bdb24c6fd 100644
+--- a/kernel/time/timekeeping.c
++++ b/kernel/time/timekeeping.c
+@@ -24,6 +24,10 @@
+ #include <linux/compiler.h>
+ #include <linux/audit.h>
+ #include <linux/random.h>
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++#include <linux/pid.h>
++#include <linux/timekeeping.h>
++#endif
+ 
+ #include "tick-internal.h"
+ #include "ntp_internal.h"
+@@ -43,6 +47,11 @@ enum timekeeping_adv_mode {
+ 
+ DEFINE_RAW_SPINLOCK(timekeeper_lock);
+ 
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++/* Protected by timekeeper_lock; set by all non-bootstrap wall-clock writes. */
++static bool bullhead_rtc_hctosys_superseded;
++#endif
++
+ /*
+  * The most important data for readout fits into a single 64 byte
+  * cache line.
+@@ -1334,6 +1343,127 @@ bool timekeeping_clocksource_has_base(enum clocksource_ids id)
+ }
+ EXPORT_SYMBOL_GPL(timekeeping_clocksource_has_base);
+ 
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++/*
++ * The installed Debian root's build floor is a policy input, not proof that
++ * PID 1's set is implicit. Only PID 1 may use the narrowly bounded bootstrap
++ * exception; all other successful wall-clock writes supersede RTC restore.
++ */
++static bool bullhead_rtc_is_bootstrap_floor(const struct timespec64 *old,
++					    const struct timespec64 *new)
++{
++	const struct timespec64 floor = {
++		.tv_sec = CONFIG_RTC_BULLHEAD_HCTOSYS_BOOTSTRAP_EPOCH,
++	};
++
++	/*
++	 * The target's systemd 257.13 PID 1 applied 1776109085 (2026-04-13
++	 * 19:38:05 UTC); this page is not proof for a future image. Reconfirm
++	 * both the floor and this policy exception when changing the root.
++	 */
++	return is_global_init(current) &&
++	       timespec64_compare(old, &floor) < 0 &&
++	       new->tv_sec == floor.tv_sec;
++}
++
++static inline bool bullhead_rtc_hctosys_window_expired(void)
++{
++	return ktime_get_boot_fast_ns() >=
++	       (u64)CONFIG_RTC_BULLHEAD_HCTOSYS_WINDOW_SECONDS * NSEC_PER_SEC;
++}
++
++int bullhead_rtc_hctosys_wait(void)
++{
++	struct timekeeper next;
++	struct timespec64 now;
++	unsigned long flags;
++	int ret;
++
++	raw_spin_lock_irqsave(&timekeeper_lock, flags);
++	if (timekeeping_suspended) {
++		ret = -EBUSY;
++		goto out;
++	}
++	if (bullhead_rtc_hctosys_superseded) {
++		ret = -ECANCELED;
++		goto out;
++	}
++	if (bullhead_rtc_hctosys_window_expired()) {
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++	next = tk_core.timekeeper;
++	timekeeping_forward_now(&next);
++	now = tk_xtime(&next);
++	ret = now.tv_sec >= CONFIG_RTC_BULLHEAD_HCTOSYS_BOOTSTRAP_EPOCH ?
++		0 : -EAGAIN;
++out:
++	raw_spin_unlock_irqrestore(&timekeeper_lock, flags);
++	return ret;
++}
++
++int bullhead_rtc_hctosys_set_if_forward(const struct timespec64 *ts)
++{
++	struct timekeeper next;
++	struct timekeeper *tk = &tk_core.timekeeper;
++	struct timespec64 delta, now, threshold = { .tv_sec = 2 };
++	unsigned long flags;
++	int ret = 0;
++
++	if (!timespec64_valid_settod(ts) ||
++	    ts->tv_sec < CONFIG_RTC_BULLHEAD_HCTOSYS_MIN_UTC ||
++	    ts->tv_sec > CONFIG_RTC_BULLHEAD_HCTOSYS_MAX_UTC)
++		return -ERANGE;
++
++	raw_spin_lock_irqsave(&timekeeper_lock, flags);
++	if (timekeeping_suspended) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	if (bullhead_rtc_hctosys_superseded) {
++		ret = -ECANCELED;
++		goto unlock;
++	}
++	if (bullhead_rtc_hctosys_window_expired()) {
++		ret = -ETIMEDOUT;
++		goto unlock;
++	}
++	next = *tk;
++	timekeeping_forward_now(&next);
++	now = tk_xtime(&next);
++	if (now.tv_sec < CONFIG_RTC_BULLHEAD_HCTOSYS_BOOTSTRAP_EPOCH) {
++		ret = -EAGAIN;
++		goto unlock;
++	}
++	delta = timespec64_sub(*ts, now);
++	/* Strictly more than two seconds ahead; never set backwards or near-now. */
++	if (timespec64_compare(&delta, &threshold) <= 0) {
++		ret = -ETIME;
++		goto unlock;
++	}
++	if (timespec64_compare(&next.wall_to_monotonic, &delta) > 0) {
++		ret = -EINVAL;
++		goto unlock;
++	}
++
++	/* Commit only after every rejection check; preserve NTP discipline. */
++	write_seqcount_begin(&tk_core.seq);
++	tk_set_wall_to_mono(&next,
++			    timespec64_sub(next.wall_to_monotonic, delta));
++	tk_set_xtime(&next, ts);
++	*tk = next;
++	timekeeping_update(tk, TK_MIRROR | TK_CLOCK_WAS_SET);
++	write_seqcount_end(&tk_core.seq);
++	raw_spin_unlock_irqrestore(&timekeeper_lock, flags);
++	clock_was_set(CLOCK_SET_WALL);
++	return 0;
++
++unlock:
++	raw_spin_unlock_irqrestore(&timekeeper_lock, flags);
++	return ret;
++}
++#endif
++
+ /**
+  * do_settimeofday64 - Sets the time of day.
+  * @ts:     pointer to the timespec64 variable containing the new time
+@@ -1366,6 +1496,10 @@ int do_settimeofday64(const struct timespec64 *ts)
+ 	tk_set_wall_to_mono(tk, timespec64_sub(tk->wall_to_monotonic, ts_delta));
+ 
+ 	tk_set_xtime(tk, ts);
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	if (!bullhead_rtc_is_bootstrap_floor(&xt, ts))
++		bullhead_rtc_hctosys_superseded = true;
++#endif
+ out:
+ 	timekeeping_update(tk, TK_CLEAR_NTP | TK_MIRROR | TK_CLOCK_WAS_SET);
+ 
+@@ -1415,6 +1549,10 @@ static int timekeeping_inject_offset(const struct timespec64 *ts)
+ 
+ 	tk_xtime_add(tk, ts);
+ 	tk_set_wall_to_mono(tk, timespec64_sub(tk->wall_to_monotonic, *ts));
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	if (ts->tv_sec || ts->tv_nsec)
++		bullhead_rtc_hctosys_superseded = true;
++#endif
+ 
+ error: /* even if we error out, we forwarded the time, so call update */
+ 	timekeeping_update(tk, TK_CLEAR_NTP | TK_MIRROR | TK_CLOCK_WAS_SET);
+@@ -2497,6 +2635,13 @@ int do_adjtimex(struct __kernel_timex *txc)
+ 
+ 	orig_tai = tai = tk->tai_offset;
+ 	ret = __do_adjtimex(txc, &ts, &tai, &ad);
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	/* TIME_ERROR may still follow a write; modes, not ret, define intent. */
++	if (txc->modes &&
++	    !((txc->modes & ADJ_ADJTIME) &&
++	      (txc->modes & ADJ_OFFSET_READONLY)))
++		bullhead_rtc_hctosys_superseded = true;
++#endif
+ 
+ 	if (tai != orig_tai) {
+ 		__timekeeping_set_tai_offset(tk, tai);
+-- 
+2.47.3
+

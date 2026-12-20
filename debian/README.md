@@ -100,3 +100,36 @@ across repeated boots/re-plugs, sustained operation, safe simultaneous
 charging and USB Host, internet routing, or complete reproducibility from a
 clean checkout. The motherboard's userdata is shared with Android and was
 not backed up as part of this project.
+
+## Overlay and rootfs reference (from the radio reproduction work)
+
+A later reproduction pass added a public reference configuration for the
+base system and the wireless setup. All paths below are relative to this
+directory:
+
+- [`overlay/`](overlay/) — the five static files (USB NCM gadget, service
+  unit, two networkd networks, and a credential-free wpa_supplicant
+  template) plus [`packages/base-packages.list`](packages/base-packages.list).
+  This is a **public rebuild reference configuration, not a byte-for-byte
+  backup** of the files that existed on the phone; package versions and
+  credentials are not locked. How to install them in an isolated
+  environment: [`docs/USAGE.md`](docs/USAGE.md). Limits of the isolation
+  testing: [`docs/VALIDATION.md`](docs/VALIDATION.md).
+- [`docs/ROOTFS.md`](docs/ROOTFS.md) — Wi‑Fi firmware handling in a
+  disposable rootfs (divert before install), per-device board data and
+  Bluetooth address rules, and the verified module layout (the ramdisk
+  carries no modules; the ~720 `.ko` live in the persistent rootfs under
+  `/lib/modules/<release>/`).
+- [`docs/`](docs/) index of the above.
+- [`../scripts/guard/wlan-board-guard.sh`](../scripts/guard/wlan-board-guard.sh)
+  and [`../docs/wifi-board-data.md`](../docs/wifi-board-data.md) — an
+  optional rootfs-side guard that re-verifies the per-device board file
+  against the vendor partition before each `ath10k_pci` load. **The guard
+  script has never been run on a device**; it ships as reviewed reference
+  code only.
+
+The overlay reproduces the USB NCM values already described above
+(`172.16.42.1/24`, fixed local MAC, single-address DHCP) from the same
+reconstruction, so the two sets of files stay consistent. None of these
+files contain per-device board data, Bluetooth addresses, pairing keys, or
+network credentials.

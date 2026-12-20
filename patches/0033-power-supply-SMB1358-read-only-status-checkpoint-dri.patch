@@ -1,0 +1,262 @@
+From f6f76e3796b926b405e4da5370d8b20fce015040 Mon Sep 17 00:00:00 2001
+From: bullhead-readonly <readonly@bullhead.local>
+Date: Sat, 19 Dec 2026 23:50:36 +0800
+Subject: [PATCH 4/4] power: supply: SMB1358 read-only status checkpoint driver
+
+Adds drivers/power/supply/smb1358-ro-status.c as
+CONFIG_SMB1358_RO_STATUS: a read-only I2C driver for compatible
+qcom,smb1358-status, bound to the explicitly instantiated client at
+QUP6 (f9928000) address 0x1c on bullhead.
+
+Function: reading a sysfs file (cfg_14 0x14, version1 0x2a, cmd_chg
+0x42, status_4 0x4a) performs exactly one I2C read cycle of the
+matching register and formats the raw byte. Register state is never
+cached and writes never happen.
+
+Read-only boundary: no I2C writes of any kind (no smbus_write, no
+i2c_transfer with write flag), no IRQ, no regulator, no probe-time
+device access; attribute reads only. cmd_chg is a command latch and is
+never presented as physical charge state; status_4 interpretation
+follows the pinned reference source and is labelled unverified.
+
+Device verification (RAM boot, no partition flash, p37 SHA unchanged):
+  - research/bullhead-charge-port/romod/SMB1358-FIRSTREAD-RESULT.md
+    boot 3e2cdbca-3ac9-4c7c-847a-cd6c80ca8d2b: first-ever Linux-side
+    SMB1358 communication; driver bound to 1-001c after QUP6 switched
+    to FIFO mode; cfg_14=0xd6 version1=0x20 cmd_chg=0x00 status_4=0x80.
+  - research/bullhead-charge-port/trim-boot-20261219/MODULE-REGRESSION.md
+    boot 45e97315-ef6a-4e0c-a134-52ec8ab2a4d0, kernel
+    6.12.112-trim-g35da693311a4-dirty: smb1358-ro-status.ko SHA-256
+    d6e0779b3403b2e4739c4338407e9dd31b934656f8781b690c63f2be1e0b59cf,
+    insmod rc=0, same four values reproduced.
+  - romod/FG-SMB-FIRSTBOOT-RESULT.md boot ba3dfce2-0af3-49e4-b6d5-
+    7db0aa39eb53: first insmod rc=0 (DMA-era, client not yet created).
+
+Source provenance: byte-identical to the device-verified module source
+parallel-v2-20261218/driver/smb1358-ro-status.c (SHA-256 eb58d6bb...;
+the 061564d6 FIFO-run .ko and the d6e0779b trim .ko were both built
+from this file). Logic unchanged.
+
+Build config: trim config out-config-trim-v7/.config (SHA-256
+67865df2...); external build per trim-modules logs (make -C <src>
+O=out-config-trim-v7 M=<abs> ARCH=arm64
+CROSS_COMPILE=aarch64-linux-gnu- W=1); vermagic
+6.12.112-trim-g35da693311a4-dirty SMP preempt mod_unload aarch64.
+---
+ drivers/power/supply/Kconfig             |  13 ++
+ drivers/power/supply/Makefile            |   1 +
+ drivers/power/supply/smb1358-ro-status.c | 171 +++++++++++++++++++++++
+ 3 files changed, 185 insertions(+)
+ create mode 100644 drivers/power/supply/smb1358-ro-status.c
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index ff9bb538b..898913141 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1043,4 +1043,17 @@ config PMI8994_BCL_READONLY
+ 	  / bcl_read_ibat single-shot path and the vendor bcl_calibrate()
+ 	  conversion chain; nothing enables monitoring, nothing is written.
+ 
++
++config SMB1358_RO_STATUS
++	tristate "Experimental SMB1358 read-only status access (explicit I2C client)"
++	depends on I2C && OF
++	default n
++	help
++	  Read-only SMB1358 parallel-charger status checkpoint driver for an
++	  explicitly instantiated I2C client (QUP6 bus, address 0x1c).
++	  Reading a sysfs file performs exactly one I2C read cycle of the
++	  matching register; nothing is written, no IRQ or regulator is
++	  requested, and a command latch is never presented as physical
++	  charge state.
++
+ endif # POWER_SUPPLY
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 808f2a2d8..201a30e97 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -119,3 +119,4 @@ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_pmi8998_charger.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+ obj-$(CONFIG_PMI8994_FG_PSY)		+= pmi8994_fg_psy.o
+ obj-$(CONFIG_PMI8994_BCL_READONLY)	+= pmi8994_bcl_readonly.o
++obj-$(CONFIG_SMB1358_RO_STATUS)	+= smb1358-ro-status.o
+diff --git a/drivers/power/supply/smb1358-ro-status.c b/drivers/power/supply/smb1358-ro-status.c
+new file mode 100644
+index 000000000..184d6dee6
+--- /dev/null
++++ b/drivers/power/supply/smb1358-ro-status.c
+@@ -0,0 +1,171 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Read-only SMB1358 status access for an explicitly instantiated I2C client.
++ *
++ * This module performs no writes, does not request an IRQ or regulator, and
++ * does not infer that a command latch is physical charge state. Register
++ * reads happen only when a sysfs file is read.
++ */
++#include <linux/errno.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/sysfs.h>
++
++#define SMB1358_REG_CFG_14	0x14
++#define SMB1358_REG_VERSION1	0x2a
++#define SMB1358_REG_CMD_CHG	0x42
++#define SMB1358_REG_STATUS_4	0x4a
++#define SMB1358_CMD_OTG_EN	BIT(0)
++#define SMB1358_CMD_CHG_EN	BIT(1)
++#define SMB1358_STATUS_HOLD_OFF	BIT(3)
++#define SMB1358_STATUS_CHG_TYPE	GENMASK(2, 1)
++
++struct smb1358_ro {
++	struct i2c_client *client;
++	struct mutex io_lock;
++};
++
++static int smb1358_ro_read(struct smb1358_ro *ro, u8 reg, u8 *value)
++{
++	int ret;
++
++	mutex_lock(&ro->io_lock);
++	ret = i2c_smbus_read_byte_data(ro->client, reg);
++	mutex_unlock(&ro->io_lock);
++	if (ret < 0)
++		return ret;
++	*value = (u8)ret;
++	return 0;
++}
++
++static ssize_t cfg_14_show(struct device *dev,
++			   struct device_attribute *attr, char *buf)
++{
++	struct smb1358_ro *ro = dev_get_drvdata(dev);
++	u8 value;
++	int ret = smb1358_ro_read(ro, SMB1358_REG_CFG_14, &value);
++
++	if (ret)
++		return ret;
++	return sysfs_emit(buf, "0x%02x\n", value);
++}
++static DEVICE_ATTR_RO(cfg_14);
++
++static ssize_t version1_show(struct device *dev,
++			     struct device_attribute *attr, char *buf)
++{
++	struct smb1358_ro *ro = dev_get_drvdata(dev);
++	u8 value;
++	int ret = smb1358_ro_read(ro, SMB1358_REG_VERSION1, &value);
++
++	if (ret)
++		return ret;
++	/* Reference probe reads this register but does not match its value. */
++	return sysfs_emit(buf, "0x%02x (reference source does not validate ID)\n",
++			  value);
++}
++static DEVICE_ATTR_RO(version1);
++
++static ssize_t cmd_chg_show(struct device *dev,
++			    struct device_attribute *attr, char *buf)
++{
++	struct smb1358_ro *ro = dev_get_drvdata(dev);
++	u8 value;
++	int ret = smb1358_ro_read(ro, SMB1358_REG_CMD_CHG, &value);
++
++	if (ret)
++		return ret;
++	return sysfs_emit(buf,
++			  "0x%02x cmd_charge_bit1=%u otg_bit0=%u "
++			  "(command latch; not physical-state proof)\n",
++			  value, !!(value & SMB1358_CMD_CHG_EN),
++			  !!(value & SMB1358_CMD_OTG_EN));
++}
++static DEVICE_ATTR_RO(cmd_chg);
++
++static ssize_t status_4_show(struct device *dev,
++			     struct device_attribute *attr, char *buf)
++{
++	struct smb1358_ro *ro = dev_get_drvdata(dev);
++	u8 value;
++	unsigned int charge_type;
++	const char *reference_status;
++	int ret = smb1358_ro_read(ro, SMB1358_REG_STATUS_4, &value);
++
++	if (ret)
++		return ret;
++	charge_type = FIELD_GET(SMB1358_STATUS_CHG_TYPE, value);
++	if (value & SMB1358_STATUS_HOLD_OFF)
++		reference_status = "NOT_CHARGING";
++	else if (charge_type == 0)
++		reference_status = "DISCHARGING";
++	else
++		reference_status = "CHARGING";
++	return sysfs_emit(buf,
++			  "0x%02x hold_off=%u charge_type=%u "
++			  "reference_status=%s "
++			  "(not an independently verified stop)\n",
++			  value, !!(value & SMB1358_STATUS_HOLD_OFF),
++			  charge_type, reference_status);
++}
++static DEVICE_ATTR_RO(status_4);
++
++static struct attribute *smb1358_ro_attrs[] = {
++	&dev_attr_cfg_14.attr,
++	&dev_attr_version1.attr,
++	&dev_attr_cmd_chg.attr,
++	&dev_attr_status_4.attr,
++	NULL,
++};
++
++static const struct attribute_group smb1358_ro_group = {
++	.attrs = smb1358_ro_attrs,
++};
++
++static int smb1358_ro_probe(struct i2c_client *client)
++{
++	struct smb1358_ro *ro;
++
++	if (!i2c_check_functionality(client->adapter,
++				     I2C_FUNC_SMBUS_BYTE_DATA))
++		return dev_err_probe(&client->dev, -EOPNOTSUPP,
++				     "SMBus byte-data reads unavailable\n");
++
++	ro = devm_kzalloc(&client->dev, sizeof(*ro), GFP_KERNEL);
++	if (!ro)
++		return -ENOMEM;
++	ro->client = client;
++	mutex_init(&ro->io_lock);
++	i2c_set_clientdata(client, ro);
++
++	return devm_device_add_group(&client->dev, &smb1358_ro_group);
++}
++
++static const struct of_device_id smb1358_ro_of_match[] = {
++	/* Distinct from the stock "qcom,smb1358-charger" so a future writing
++	 * driver can never silently bind this read-only checkpoint node. */
++	{ .compatible = "qcom,smb1358-status" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, smb1358_ro_of_match);
++
++static const struct i2c_device_id smb1358_ro_i2c_ids[] = {
++	{ "smb1358-ro-status", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, smb1358_ro_i2c_ids);
++
++static struct i2c_driver smb1358_ro_driver = {
++	.driver = {
++		.name = "smb1358-ro-status",
++		.of_match_table = smb1358_ro_of_match,
++	},
++	.probe = smb1358_ro_probe,
++	.id_table = smb1358_ro_i2c_ids,
++};
++module_i2c_driver(smb1358_ro_driver);
++
++MODULE_DESCRIPTION("Read-only SMB1358 register status reporting");
++MODULE_LICENSE("GPL");
+-- 
+2.56.1
+

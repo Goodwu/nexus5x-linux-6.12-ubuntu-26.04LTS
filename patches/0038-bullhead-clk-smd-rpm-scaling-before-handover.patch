@@ -1,0 +1,12 @@
+diff --git a/drivers/clk/qcom/clk-smd-rpm.c b/drivers/clk/qcom/clk-smd-rpm.c
+index 45c5255bc..6235d6a05 100644
+--- a/drivers/clk/qcom/clk-smd-rpm.c
++++ b/drivers/clk/qcom/clk-smd-rpm.c
+@@ -821,6 +821,7 @@ static const struct rpm_smd_clk_desc rpm_clk_msm8992 = {
+ 	.num_clks = ARRAY_SIZE(msm8992_clks),
+ 	.icc_clks = bimc_pcnoc_snoc_cnoc_ocmem_icc_clks,
+ 	.num_icc_clks = ARRAY_SIZE(bimc_pcnoc_snoc_cnoc_ocmem_icc_clks),
++	.scaling_before_handover = true,
+ };
+ 
+ static struct clk_smd_rpm *msm8994_clks[] = {

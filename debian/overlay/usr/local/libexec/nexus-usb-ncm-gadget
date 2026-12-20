@@ -1,0 +1,63 @@
+#!/bin/sh
+set -eu
+
+CONFIGFS=/sys/kernel/config
+GADGET="$CONFIGFS/usb_gadget/nexus-debian"
+UDC=
+
+mkdir -p "$CONFIGFS"
+if ! mountpoint -q "$CONFIGFS"; then
+    mount -t configfs none "$CONFIGFS" || {
+        echo "USB NCM: configfs unavailable; skipping"
+        exit 0
+    }
+fi
+
+# The initramfs may already have configured the gadget.
+if [ -e /sys/class/net/usb0 ]; then
+    echo "USB NCM: reusing existing usb0 from initramfs"
+    exit 0
+fi
+
+i=0
+while [ "$i" -lt 8 ]; do
+    for candidate in /sys/class/udc/*; do
+        [ -e "$candidate" ] || continue
+        UDC=${candidate##*/}
+        break
+    done
+    [ -n "$UDC" ] && break
+    sleep 0.5
+    i=$((i + 1))
+done
+if [ -z "$UDC" ]; then
+    echo "USB NCM: no UDC after 4 s; skipping"
+    exit 0
+fi
+
+if [ -e "$GADGET" ]; then
+    echo "USB NCM: existing configfs gadget found; leaving it untouched"
+    exit 0
+fi
+
+mkdir -p "$GADGET/strings/0x409" \
+    "$GADGET/configs/c.1/strings/0x409" \
+    "$GADGET/functions/ncm.usb0"
+printf '%s\n' 0x1d6b > "$GADGET/idVendor"
+printf '%s\n' 0x0104 > "$GADGET/idProduct"
+printf '%s\n' 0x0100 > "$GADGET/bcdDevice"
+printf '%s\n' 0x0200 > "$GADGET/bcdUSB"
+printf '%s\n' Nexus > "$GADGET/strings/0x409/manufacturer"
+printf '%s\n' "Nexus 5X Debian USB NCM" > "$GADGET/strings/0x409/product"
+printf '%s\n' bullhead-ncm > "$GADGET/strings/0x409/serialnumber"
+printf '%s\n' "USB NCM debug" > "$GADGET/configs/c.1/strings/0x409/configuration"
+printf '%s\n' 0xC0 > "$GADGET/configs/c.1/bmAttributes"
+printf '%s\n' 250 > "$GADGET/configs/c.1/MaxPower"
+printf '%s\n' 02:00:00:42:00:01 > "$GADGET/functions/ncm.usb0/dev_addr"
+printf '%s\n' 02:00:00:42:00:02 > "$GADGET/functions/ncm.usb0/host_addr"
+ln -s "$GADGET/functions/ncm.usb0" "$GADGET/configs/c.1/ncm.usb0"
+if ! printf '%s\n' "$UDC" > "$GADGET/UDC"; then
+    echo "USB NCM: failed to bind $UDC; continuing boot"
+    exit 0
+fi
+echo "USB NCM: bound $UDC"

@@ -1,0 +1,1397 @@
+From fda4ace2c6b4500647736b835fcf17272ef81ef5 Mon Sep 17 00:00:00 2001
+From: bullhead-readonly <readonly@bullhead.local>
+Date: Sat, 19 Dec 2026 23:50:24 +0800
+Subject: [PATCH 3/4] power: supply: PMI8994 BCL fg_user_adc read-only battery
+ sample
+
+Adds drivers/power/supply/pmi8994_bcl_readonly.c (plus its
+bcl_readonly_core.h / bcl_readonly_regs.h / bcl_ro_hoststub.h helpers)
+as CONFIG_PMI8994_BCL_READONLY, bound to compatible
+qcom,pmi8994-bcl-readonly on the PMI8994 SID 2 fg_user_adc child
+node (reg 0x4200). Vendor reference: LineageOS
+android_kernel_lge_bullhead bb444cc drivers/power/bcl_peripheral.c.
+
+Function: per attribute read the driver performs one 3-byte consecutive
+regmap_bulk_read per channel (VBAT 0x4254 / IBAT 0x4255), accepts the
+sample only when value byte == copy byte, and reports (int8_t)bytes[0].
+bcl_bytes reports a joint two-channel dump; bcl_snapshot (added after
+the DEVICE-LOADTEST pairing erratum) takes one 3-byte bulk read per
+channel plus fresh calibration reads inside one attribute access and
+converts exactly the bytes it prints (vendor conversion chain,
+s64 carrier, division order kept). Calibration bytes (V_GAIN 0x4260,
+I_SENSE_SRC 0x4265, selected gain/offset pair 0x4261-0x4264) are read
+fresh from the device on every converting read; nothing cached, nothing
+defaulted.
+
+Read-only boundary: no regmap writes, no MONITOR_EN (0x4246), no
+threshold registers (0x4258-0x425b, 0x4266-0x4269), no PON spare work,
+no IRQ, no polling, no delayed work, no DT modification. Data
+freshness is not guaranteed: the module does not enable monitoring.
+Attributes are root-only (0400).
+
+Device verification (RAM boot, no partition flash, p37 SHA unchanged):
+  - research/bullhead-charge-port/bcl-readonly-20261219/DEVICE-CAL-RESULT.md
+    and DEVICE-CALIB-RESULT.md, boot 518e7f86-b444-4364-8b90-a9945f1741fc,
+    kernel 6.12.112-trim-g35da693311a4-dirty: calibration build loaded,
+    probe zero I/O.
+  - DEVICE-SNAPSHOT-RESULT.md, same boot: bcl_readonly_snap.ko SHA-256
+    cf373b48137bca910edbb2d5ee8ab01abbd631483cf31be740e50dc74f778deb,
+    six stable-state paired samples with raw and converted values
+    matching the vendor formula; not-atomic-across-channels caveat
+    stated on-device.
+  - DEVICE-LOADTEST-RESULT.md: load-step erratum that motivated the
+    bcl_snapshot pairing design.
+  - ibat sign convention: research/bullhead-charge-port/ibat-sign-20261219/RESULT.md
+    (vbus-absent sampling; sign/zero point remain unverified).
+  - Telemetry cross-check: scripts/charge-telemetry.sh reads bcl_snapshot
+    once per line (bcl_pair_source=snapshot on device, boot 518e7f86).
+
+Source provenance: byte-identical to the device-verified snapshot
+module sources (SHA-256 bcl_readonly.c 2e4eb5f9..., core.h 96d3ade3...,
+regs.h 4b4373a3..., per bcl-readonly-20261219/logs/source-sha256.txt;
+the cf373b48 .ko was built from exactly these files). Logic unchanged.
+
+Build config: trim config out-config-trim-v7/.config (SHA-256
+67865df2...); OMV build per bcl-readonly-20261219/logs/omv-build-snap.*
+(make -C <src> O=out-config-trim-v7 M=<abs> ARCH=arm64
+CROSS_COMPILE=aarch64-linux-gnu-); vermagic
+6.12.112-trim-g35da693311a4-dirty SMP preempt mod_unload aarch64.
+---
+ drivers/power/supply/Kconfig                |  12 +
+ drivers/power/supply/Makefile               |   1 +
+ drivers/power/supply/bcl_readonly_core.h    | 269 +++++++++
+ drivers/power/supply/bcl_readonly_regs.h    |  75 +++
+ drivers/power/supply/bcl_ro_hoststub.h      | 301 ++++++++++
+ drivers/power/supply/pmi8994_bcl_readonly.c | 624 ++++++++++++++++++++
+ 6 files changed, 1282 insertions(+)
+ create mode 100644 drivers/power/supply/bcl_readonly_core.h
+ create mode 100644 drivers/power/supply/bcl_readonly_regs.h
+ create mode 100644 drivers/power/supply/bcl_ro_hoststub.h
+ create mode 100644 drivers/power/supply/pmi8994_bcl_readonly.c
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 7fd159fb2..ff9bb538b 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1031,4 +1031,16 @@ config PMI8994_FG_PSY
+ 	  the device. Optional charger status reads use absolute PMI8994
+ 	  register addresses and never write.
+ 
++
++config PMI8994_BCL_READONLY
++	tristate "Experimental PMI8994 BCL fg_user_adc read-only battery sample"
++	depends on MFD_SPMI_PMIC && OF && REGMAP
++	default n
++	help
++	  Read-only PMI8994 (SID 2) BCL fg_user_adc sample driver on the
++	  fg_user_adc child node (reg 0x4200). Each attribute read performs
++	  one or a few SPMI register reads mirroring the vendor bcl_read_vbat
++	  / bcl_read_ibat single-shot path and the vendor bcl_calibrate()
++	  conversion chain; nothing enables monitoring, nothing is written.
++
+ endif # POWER_SUPPLY
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 3cfcb6445..808f2a2d8 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -118,3 +118,4 @@ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
+ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_pmi8998_charger.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+ obj-$(CONFIG_PMI8994_FG_PSY)		+= pmi8994_fg_psy.o
++obj-$(CONFIG_PMI8994_BCL_READONLY)	+= pmi8994_bcl_readonly.o
+diff --git a/drivers/power/supply/bcl_readonly_core.h b/drivers/power/supply/bcl_readonly_core.h
+new file mode 100644
+index 000000000..5eae0d1a6
+--- /dev/null
++++ b/drivers/power/supply/bcl_readonly_core.h
+@@ -0,0 +1,269 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * PMI8994 BCL fg_user_adc read-only sample core.
++ *
++ * Pure value-only helpers shared by the kernel module and the host-only test.
++ * Every field below is annotated with the fixed vendor reference:
++ * LineageOS android_kernel_lge_bullhead commit bb444cc45bd3,
++ * drivers/power/bcl_peripheral.c. The raw path exposes only raw bytes and
++ * the vendor's own signed value. The conversion path (bcl_calib_decode /
++ * bcl_convert_vbat_uv / bcl_convert_ibat_ua) reproduces the vendor chain
++ * arithmetically, but ONLY with calibration bytes actually read from the
++ * device at attribute time (see bcl_readonly.c); nothing is ever guessed.
++ *
++ * Vendor facts mirrored here (bcl_peripheral.c, bb444cc45bd3):
++ * - fg_user_adc base 0x4200 (bcl_get_devicetree_data "fg_user_adc");
++ *   BCL_VBAT_VALUE = base+0x54 = 0x4254, BCL_IBAT_VALUE = base+0x55 =
++ *   0x4255, copies at base+0x56/0x57 = 0x4256/0x4257
++ *   (BCL_VBAT_CP_VALUE/BCL_IBAT_CP_VALUE).
++ * - bcl_read_vbat (L537) / bcl_read_ibat (L451) issue one 3-byte
++ *   bcl_read_multi_register() at 0x4254/0x4255 into an int8_t val[3]
++ *   (one consecutive SPMI extended read), then retry while
++ *   val[0] != val[2] up to BCL_READ_RETRY_LIMIT (3) extra attempts, and
++ *   fail with -ENODEV if still unequal. The compare is byte-for-byte on
++ *   the raw bytes (int8_t); no 0xC0/0x3F masking exists anywhere in that
++ *   path. This module does NOT replicate the retry loop; it performs one
++ *   read and reports the mismatch as an error (see bcl_ro_channel_read).
++ * - The three consecutive bytes are: val[0] = this channel's VALUE
++ *   register (0x4254 or 0x4255), val[1] = the next register (the OTHER
++ *   channel's value or its copy: 0x4255/0x4256 for the VBAT read,
++ *   0x4256/0x4257 for the IBAT read), val[2] = this channel's COPY
++ *   register (0x4256 or 0x4257). The vendor uses only (int)val[0] after
++ *   the equality check; val[1] is read but never part of the value.
++ * - Vendor unit conversion (convert_adc_to_vbat_val L201-213 /
++ *   convert_adc_to_ibat_val L231-244) multiplies by the DT scaling factor
++ *   and applies calibration gain/offset bytes selected by bcl_calibrate()
++ *   (L818-863) from BCL_I_SENSE_SRC (0x4265) bit0: RSENSE gain/offset
++ *   (0x4261/0x4262) when set, else BATFET (0x4263/0x4264); the voltage gain
++ *   always comes from BCL_V_GAIN_BAT (0x4260). The DT constants come from
++ *   msm-pmi8994.dtsi (scaling_factor=39000 for both channels,
++ *   gain_factor_num=1, gain_factor_den=128, offset_factor_num=1200,
++ *   offset_factor_den=1 for ibat only) and BCL_CONSTANT_NUM=32 (L57).
++ *   Those are the bullhead values; a different board DT would need its own.
++ *   The bcl_vbat_uv / bcl_ibat_ua attributes read the calibration bytes
++ *   fresh on every access and run this chain; bcl_*_raw / bcl_bytes never do.
++ * - Vendor result units: vbat in microvolts, ibat in microamps (as consumed
++ *   by the vendor's power_supply properties). The net-current sign
++   convention and zero point are NOT established by the vendor source;
++ *   see RESULT.md.
++ * - No refresh, monotonicity or validity guarantee exists in the vendor
++ *   source for reads taken while monitoring is disabled; callers must treat
++ *   every sample as "not guaranteed freshly updated".
++ *   This applies to the calibration bytes as well: bcl_calibrate() is run
++ *   by the vendor once at probe and again on power-supply callbacks, and
++ *   the source gives no update-rate guarantee for them.
++ */
++
++#ifndef BCL_READONLY_CORE_H
++#define BCL_READONLY_CORE_H
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++#else
++/* Host-only test build: no kernel headers available. */
++#include <stdbool.h>
++#include <stdint.h>
++
++typedef uint8_t u8;
++typedef int8_t s8;
++typedef int32_t s32;
++typedef int64_t s64;
++
++#endif /* __KERNEL__ */
++
++/* Vendor register window (bcl_peripheral.c:35-63, bb444cc45bd3). */
++#define BCL_FG_USER_ADC_BASE 0x4200U
++#define BCL_REG_VBAT_VALUE 0x4254U
++#define BCL_REG_IBAT_VALUE 0x4255U
++#define BCL_REG_VBAT_COPY 0x4256U
++#define BCL_REG_IBAT_COPY 0x4257U
++/* Calibration registers (bcl_peripheral.c:45-50). */
++#define BCL_REG_V_GAIN_BAT 0x4260U
++#define BCL_REG_I_GAIN_RSENSE 0x4261U
++#define BCL_REG_I_OFFSET_RSENSE 0x4262U
++#define BCL_REG_I_GAIN_BATFET 0x4263U
++#define BCL_REG_I_OFFSET_BATFET 0x4264U
++#define BCL_REG_I_SENSE_SRC 0x4265U
++
++/* 3-byte consecutive read length (vendor VAL_CP_REG_BUF_LEN). */
++#define BCL_RO_READ_LEN 3
++
++/*
++ * DT conversion constants for bullhead (msm-pmi8994.dtsi fg_user_adc node)
++ * and BCL_CONSTANT_NUM (bcl_peripheral.c:57). Both channels share
++ * scaling_factor; only the current channel has offset factors.
++ */
++#define BCL_SCALING_FACTOR 39000
++#define BCL_GAIN_FACTOR_NUM 1
++#define BCL_GAIN_FACTOR_DEN 128
++#define BCL_OFFSET_FACTOR_NUM 1200
++#define BCL_OFFSET_FACTOR_DEN 1
++#define BCL_CONSTANT_NUM 32
++
++enum bcl_sample_status {
++	BCL_SAMPLE_OK = 0,
++	BCL_SAMPLE_E_MISMATCH = 1,	/* val[0] != val[2], vendor error path */
++	BCL_SAMPLE_E_ARG = 3,
++};
++
++/*
++ * One channel's 3 consecutive bytes exactly as returned by the single
++ * bulk read: bytes[0] = value, bytes[1] = next register (other channel's
++ * value or its copy), bytes[2] = this channel's copy.
++ */
++struct bcl_channel_bytes {
++	u8 bytes[BCL_RO_READ_LEN];
++};
++
++struct bcl_decoded {
++	enum bcl_sample_status status;
++	/* Vendor value: (int)val[0] of each 3-byte read. No unit claim. */
++	s32 raw;
++};
++
++/*
++ * Vendor accept rule (bcl_peripheral.c bcl_read_vbat/bcl_read_ibat,
++ * bb444cc45bd3): the 3-byte read at the value register yields val[0] =
++ * value, val[1] = middle (other channel's value or copy), val[2] = copy.
++ * The value is accepted only when val[0] == val[2] byte-for-byte; the
++ * vendor then uses only (int)val[0]. This helper mirrors exactly that:
++ * raw = (s8)bytes[0]. Negative bytes (-1..-128) are ordinary values and
++ * accepted like any other. Mid bytes are never interpreted.
++ */
++static inline int bcl_decode_channel(const u8 bytes[BCL_RO_READ_LEN],
++				     s32 *raw_out)
++{
++	if (!bytes)
++		return -BCL_SAMPLE_E_ARG;
++	if (bytes[0] != bytes[2])
++		return -BCL_SAMPLE_E_MISMATCH;
++	if (raw_out)
++		*raw_out = (s32)(s8)bytes[0];
++	return BCL_SAMPLE_OK;
++}
++
++/*
++ * Calibration values exactly as vendor bcl_calibrate() (L818-863) leaves
++ * them in bcl_perph->param[]: every byte is an int8_t (L821) read with the
++ * single-byte bcl_read_register (L153), widened here to s32.
++ */
++struct bcl_calib {
++	s32 i_src;		/* L823: BCL_I_SENSE_SRC (0x4265) */
++	s32 gain_v;		/* L850: BCL_V_GAIN_BAT (0x4260) */
++	s32 gain_i;		/* L836: selected current gain */
++	s32 offset_i;		/* L844: selected current offset */
++};
++
++/*
++ * Vendor register selection rule, pure (so the host test can pin it):
++ * - L829-830: current gain  = (i_src & 0x01) ? BCL_I_GAIN_RSENSE  (0x4261)
++ *                                       : BCL_I_GAIN_BATFET  (0x4263)
++ * - L837-838: current offset = (i_src & 0x01) ? BCL_I_OFFSET_RSENSE (0x4262)
++ *                                       : BCL_I_OFFSET_BATFET (0x4264)
++ * - L845: voltage gain is always BCL_V_GAIN_BAT (0x4260), no selection.
++ * Only bit 0 of i_src is consulted, exactly as the vendor masks it.
++ * Returns 0, or -BCL_SAMPLE_E_ARG on NULL output.
++ */
++static inline int bcl_calib_select(s32 i_src, unsigned int *gain_addr,
++ 				  unsigned int *offset_addr)
++{
++	if (!gain_addr || !offset_addr)
++		return -BCL_SAMPLE_E_ARG;
++	if (i_src & 0x01) {
++		*gain_addr = BCL_REG_I_GAIN_RSENSE;
++		*offset_addr = BCL_REG_I_OFFSET_RSENSE;
++	} else {
++		*gain_addr = BCL_REG_I_GAIN_BATFET;
++		*offset_addr = BCL_REG_I_OFFSET_BATFET;
++	}
++	return BCL_SAMPLE_OK;
++}
++
++/*
++ * Assemble the vendor calibration set from the bytes the caller read:
++ * i_src = (int8_t)0x4265, gain_v = (int8_t)0x4260, and gain_i_sel /
++ * offset_i_sel = the (int8_t) bytes of the pair bcl_calib_select() chose
++ * (the caller reads 0x4265 first and then only those two registers, so
++ * the unselected pair is never touched). The selection itself is NOT
++ * re-done here: the values are already the selected pair, matching the
++ * vendor's param[BCL_PARAM_CURRENT].gain/.offset (L836/L844).
++ * Returns 0, or -BCL_SAMPLE_E_ARG on NULL output.
++ */
++static inline int bcl_calib_decode(s32 i_src, s32 gain_v, s32 gain_i_sel,
++ 				  s32 offset_i_sel, struct bcl_calib *out)
++{
++	if (!out)
++		return -BCL_SAMPLE_E_ARG;
++	out->i_src = i_src;
++	out->gain_v = gain_v;
++	out->gain_i = gain_i_sel;
++	out->offset_i = offset_i_sel;
++	return BCL_SAMPLE_OK;
++}
++
++/*
++ * Vendor convert_adc_to_vbat_val (L201-213):
++ *   *val = (*val * scaling_factor)
++ *          * (100 + (gain_factor_num * gain) * BCL_CONSTANT_NUM
++ *             / gain_factor_den)
++ *          / 100;
++ * C precedence: (gain_factor_num * gain) binds first (L209), then
++ * * BCL_CONSTANT_NUM (L210), then / gain_factor_den — integer truncation
++ * toward zero at that point — then 100 + ..., then the two outer
++ * multiplications/division left to right. The division order and position
++ * are kept identical here; only the carrier is widened to s64 so that
++ * raw * 39000 * (100 + gain*32/128) cannot overflow (max |raw|=128,
++ * |gain|=128 -> |factor| <= 132, |product| <= 128*39000*132 = 658,944,000,
++ * which already fits in s32 but not so for intermediate sums in the
++ * vendor's int on other DTs; s64 keeps every step exact).
++ * Returns vbat in microvolts (vendor unit usage).
++ */
++static inline s64 bcl_convert_vbat_uv(s32 raw, s32 gain_v)
++{
++	s64 val = (s64)raw;
++
++	/* L208: *val * scaling_factor */
++	val *= BCL_SCALING_FACTOR;
++	/* L209-210: gain_factor_num * gain * BCL_CONSTANT_NUM / gain_factor_den
++	 * (integer division, truncates toward zero, before the 100 + ...).
++	 */
++	val *= 100 + (s64)(BCL_GAIN_FACTOR_NUM * gain_v) * BCL_CONSTANT_NUM
++		/ BCL_GAIN_FACTOR_DEN;
++	/* L211: / 100 */
++	return val / 100;
++}
++
++/*
++ * Vendor convert_adc_to_ibat_val (L231-244):
++ *   *val = (*val * scaling_factor
++ *          + (offset_factor_num * offset) / offset_factor_den)
++ *         * (100 + (gain_factor_num * gain) * BCL_CONSTANT_NUM
++ *            / gain_factor_den)
++ *         / 100;
++ * Division order and position identical to the vendor; s64 carrier.
++ * Returns ibat in microamps (vendor unit usage). Sign convention and
++ * zero point of the net current are NOT established by the vendor source.
++ */
++static inline s64 bcl_convert_ibat_ua(s32 raw, s32 gain_i, s32 offset_i)
++{
++	s64 val = (s64)raw;
++	s64 offset_term;
++	s64 gain_term;
++
++	/* L238: *val * scaling_factor */
++	val *= BCL_SCALING_FACTOR;
++	/* L239-240: + (offset_factor_num * offset) / offset_factor_den */
++	offset_term = (s64)(BCL_OFFSET_FACTOR_NUM * offset_i)
++		/ BCL_OFFSET_FACTOR_DEN;
++	val += offset_term;
++	/* L241-242: * (100 + gain_factor_num * gain * BCL_CONSTANT_NUM
++	 * / gain_factor_den), integer division before the 100 + ...
++	 */
++	gain_term = 100 + (s64)(BCL_GAIN_FACTOR_NUM * gain_i) * BCL_CONSTANT_NUM
++		/ BCL_GAIN_FACTOR_DEN;
++	val *= gain_term;
++	/* L242: / 100 */
++	return val / 100;
++}
++
++#endif /* BCL_READONLY_CORE_H */
+diff --git a/drivers/power/supply/bcl_readonly_regs.h b/drivers/power/supply/bcl_readonly_regs.h
+new file mode 100644
+index 000000000..15ae3be56
+--- /dev/null
++++ b/drivers/power/supply/bcl_readonly_regs.h
+@@ -0,0 +1,75 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef BCL_READONLY_REGS_H
++#define BCL_READONLY_REGS_H
++
++#ifdef __KERNEL__
++#include <linux/kernel.h>
++#else
++/* Host-only fallback for ARRAY_SIZE and size_t. */
++#include <stddef.h>
++#undef ARRAY_SIZE
++#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
++#endif
++
++/* Single authorisation table for the module; regmap writes are impossible. */
++
++/*
++ * Vendor fg_user_adc data window (bcl_peripheral.c:35-63, bb444cc45bd3):
++ * only the value/copy register pairs read by bcl_read_vbat/bcl_read_ibat.
++ * Calibration bytes (0x4260..0x4265) are additionally whitelisted so the
++ * bcl_vbat_uv / bcl_ibat_ua attributes can read them fresh per access,
++ * mirroring vendor bcl_calibrate() (L818-863): BCL_V_GAIN_BAT=0x60 (L45),
++ * BCL_I_GAIN_RSENSE=0x61 (L46), BCL_I_OFFSET_RSENSE=0x62 (L47),
++ * BCL_I_GAIN_BATFET=0x63 (L48), BCL_I_OFFSET_BATFET=0x64 (L49),
++ * BCL_I_SENSE_SRC=0x65 (L50), all relative to base 0x4200 (L745).
++ * MONITOR_EN (0x4246), BCL_VBAT/IBAT_MIN/MAX (0x4258-0x425b),
++ * *_CLR (0x4266/0x4267), *_TRIP (0x4268/0x4269) and every other
++ * register remain rejected: this module never enables monitoring, never
++ * touches thresholds and never writes.
++ */
++#define BCL_RO_REG_VBAT_VALUE 0x4254U
++#define BCL_RO_REG_IBAT_VALUE 0x4255U
++#define BCL_RO_REG_VBAT_COPY 0x4256U
++#define BCL_RO_REG_IBAT_COPY 0x4257U
++
++/* Vendor calibration registers (bcl_peripheral.c:45-50), absolute SPMI addr. */
++#define BCL_RO_REG_V_GAIN_BAT 0x4260U
++#define BCL_RO_REG_I_GAIN_RSENSE 0x4260U + 1U	/* 0x4261 */
++#define BCL_RO_REG_I_OFFSET_RSENSE 0x4260U + 2U	/* 0x4262 */
++#define BCL_RO_REG_I_GAIN_BATFET 0x4260U + 3U	/* 0x4263 */
++#define BCL_RO_REG_I_OFFSET_BATFET 0x4260U + 4U	/* 0x4264 */
++#define BCL_RO_REG_I_SENSE_SRC 0x4260U + 5U	/* 0x4265 */
++
++/* What each address is used for in this module (labels, not behaviour). */
++#define BCL_RO_ADDR_ROLE_VALUE 1
++#define BCL_RO_ADDR_ROLE_COPY 2
++#define BCL_RO_ADDR_ROLE_MID 3	/* read incidentally inside the 3-byte read */
++#define BCL_RO_ADDR_ROLE_CALIB 4	/* single-byte calibration read */
++
++static const struct {
++	unsigned int addr;
++	int role;
++} bcl_ro_addr_map[] = {
++	{ BCL_RO_REG_VBAT_VALUE, BCL_RO_ADDR_ROLE_VALUE },
++	{ BCL_RO_REG_IBAT_VALUE, BCL_RO_ADDR_ROLE_VALUE },
++	{ BCL_RO_REG_VBAT_COPY,  BCL_RO_ADDR_ROLE_COPY },
++	{ BCL_RO_REG_IBAT_COPY,  BCL_RO_ADDR_ROLE_COPY },
++	{ BCL_RO_REG_V_GAIN_BAT, BCL_RO_ADDR_ROLE_CALIB },
++	{ BCL_RO_REG_I_GAIN_RSENSE, BCL_RO_ADDR_ROLE_CALIB },
++	{ BCL_RO_REG_I_OFFSET_RSENSE, BCL_RO_ADDR_ROLE_CALIB },
++	{ BCL_RO_REG_I_GAIN_BATFET, BCL_RO_ADDR_ROLE_CALIB },
++	{ BCL_RO_REG_I_OFFSET_BATFET, BCL_RO_ADDR_ROLE_CALIB },
++	{ BCL_RO_REG_I_SENSE_SRC, BCL_RO_ADDR_ROLE_CALIB },
++};
++
++static inline int bcl_ro_addr_allowed(unsigned int addr)
++{
++	size_t i;
++
++	for (i = 0; i < ARRAY_SIZE(bcl_ro_addr_map); i++)
++		if (bcl_ro_addr_map[i].addr == addr)
++			return 1;
++	return 0;
++}
++
++#endif /* BCL_READONLY_REGS_H */
+diff --git a/drivers/power/supply/bcl_ro_hoststub.h b/drivers/power/supply/bcl_ro_hoststub.h
+new file mode 100644
+index 000000000..b55081355
+--- /dev/null
++++ b/drivers/power/supply/bcl_ro_hoststub.h
+@@ -0,0 +1,301 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Host stub environment that lets the real bcl_readonly.c I/O functions
++ * compile and run against a fake regmap. Kernel builds never see this.
++ *
++ * Strategy: provide minimal host typedefs for the linux headers the
++ * module includes, a tiny regmap API surface (regmap_bulk_read,
++ * regmap_get_device/val_bytes/reg_stride, regmap_init/regmap_exit,
++ * regmap_bus with a read callback), plus stubs for the platform/of/sysfs
++ * helpers the module references at file scope. The test then #includes
++ * bcl_readonly.c directly with BCL_RO_HOST_IMPLEMENTATION defined.
++ */
++#ifndef BCL_RO_HOSTSTUB_H
++#define BCL_RO_HOSTSTUB_H
++
++/* ---- minimal linux type shims ------------------------------------------ */
++
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++#include <stdio.h>
++#include <stdbool.h>
++
++typedef uint8_t u8;
++typedef uint16_t u16;
++typedef uint32_t u32;
++typedef uint64_t u64;
++typedef int8_t s8;
++typedef int16_t s16;
++typedef int32_t s32;
++typedef int64_t s64;
++typedef long ssize_t;
++typedef uint16_t __le16;
++typedef uint32_t __be32;
++typedef uint16_t __le32;
++
++#define EIO 5
++#define EINVAL 22
++#define ENODEV 19
++#define ERANGE 34
++#define ETIMEDOUT 110
++#define PAGE_SIZE 4096U
++
++#ifndef ARRAY_SIZE
++#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
++#endif
++
++#define GFP_KERNEL 0
++
++static inline __be32 cpu_to_be32(uint32_t v)
++{
++	union { uint32_t u; uint8_t b[4]; } c;
++	uint8_t tmp;
++
++	c.u = v;
++	tmp = c.b[0]; c.b[0] = c.b[3]; c.b[3] = tmp;
++	tmp = c.b[1]; c.b[1] = c.b[2]; c.b[2] = tmp;
++	return (__be32)c.u;
++}
++
++static inline uint32_t be32_to_cpup(const __be32 *p)
++{
++	union { uint32_t u; uint8_t b[4]; } c;
++
++	c.u = (uint32_t)*p;
++	{
++		uint8_t tmp = c.b[0];
++
++		c.b[0] = c.b[3]; c.b[3] = tmp;
++		tmp = c.b[1]; c.b[1] = c.b[2]; c.b[2] = tmp;
++	}
++	return c.u;
++}
++
++static inline int stub_strcmp(const char *a, const char *b)
++{
++	while (*a && *a == *b) {
++		a++;
++		b++;
++	}
++	return (unsigned char)*a - (unsigned char)*b;
++}
++
++#define strcmp(a, b) stub_strcmp((a), (b))
++
++static inline const char *kbasename(const char *path)
++{
++	const char *p = strrchr(path, '/');
++
++	return p ? p + 1 : path;
++}
++
++/* ---- regmap stub --------------------------------------------------------- */
++
++/* device keeps just what the module's checks reference. */
++struct device_node_stub;
++
++struct device {
++	struct device *parent;
++	const char *name;
++	void *of_node;
++};
++
++static inline const char *dev_name(const struct device *dev)
++{
++	return dev && dev->name ? dev->name : "";
++}
++
++static inline void *dev_get_drvdata(const struct device *dev)
++{
++	return dev ? dev->of_node : NULL; /* host reuse: drvdata slot */
++}
++
++enum regmap_endian {
++	REGMAP_ENDIAN_NATIVE,
++};
++
++struct regmap_config {
++	unsigned int reg_bits;
++	unsigned int val_bits;
++	unsigned int max_register;
++};
++
++struct regmap_bus {
++	int (*read)(void *context, const void *reg_buf, size_t reg_len,
++		    void *val_buf, size_t val_len);
++	enum regmap_endian val_format_endian;
++};
++
++struct regmap {
++	struct device *device;
++	struct regmap_bus *bus;
++	void *bus_context;
++	unsigned int val_bytes;
++	unsigned int reg_stride;
++};
++
++static inline struct regmap *regmap_init(struct device *dev,
++					 struct regmap_bus *bus,
++					 void *bus_context,
++					 const struct regmap_config *cfg)
++{
++	struct regmap *map = calloc(1, sizeof(*map));
++
++	if (!map)
++		return NULL;
++	map->device = dev;
++	map->bus = bus;
++	map->bus_context = bus_context;
++	map->val_bytes = cfg->val_bits / 8;
++	map->reg_stride = cfg->reg_bits / 8 >= 1 ? 1 : 1;
++	return map;
++}
++
++static inline void regmap_exit(struct regmap *map)
++{
++	free(map);
++}
++
++static inline int regmap_bulk_read(struct regmap *map, unsigned int addr,
++				   void *val_buf, size_t val_len)
++{
++	/*
++	 * Simulate a single consecutive read of val_len bytes in one bus
++	 * transaction (reg_len==1 signals "one register block" to the bus
++	 * callback), then let the callback fill val_len bytes.
++	 */
++	return map->bus->read(map->bus_context, &addr, 1, val_buf, val_len);
++}
++
++static inline struct device *regmap_get_device(struct regmap *map)
++{
++	return map->device;
++}
++
++static inline int regmap_get_val_bytes(struct regmap *map)
++{
++	return (int)map->val_bytes;
++}
++
++static inline int regmap_get_reg_stride(struct regmap *map)
++{
++	return (int)map->reg_stride;
++}
++
++/* ---- platform/of/dev stubs used at file scope or in unused paths -------- */
++
++struct of_device_id {
++	char compatible[64];
++};
++
++struct platform_device {
++	struct device dev;
++};
++
++static inline int of_device_is_compatible(const void *node, const char *compat)
++{
++	(void)node;
++	(void)compat;
++	return 0; /* probe path is not exercised by host tests */
++}
++
++static inline const __be32 *of_get_address(const void *node, int idx,
++					   unsigned long long *size,
++					   unsigned int *flags)
++{
++	(void)node;
++	(void)idx;
++	(void)size;
++	(void)flags;
++	return NULL;
++}
++
++static inline int of_property_match_string(const void *node,
++					   const char *prop, const char *compat)
++{
++	(void)node;
++	(void)prop;
++	(void)compat;
++	return -1;
++}
++
++static inline const char *of_node_full_name(const void *node)
++{
++	(void)node;
++	return "";
++}
++
++static inline int dev_get_regmap_fail(void)
++{
++	return 0;
++}
++
++#define ENOMEM 12
++/* Consume fmt without needing varargs: comma operator inside sizeof. */
++#define dev_err_probe(dev, rc, ...) \
++	((rc) + (int)sizeof(((void)(dev), (__VA_ARGS__) && 0)))
++#define dev_get_regmap(dev, name) ((struct regmap *)0)
++#define devm_kzalloc(dev, size, flags) (calloc(1, (size)))
++#define dev_info(dev, ...) ((void)(dev), 0 ? ((__VA_ARGS__) && 0) : 0)
++#define platform_set_drvdata(pdev, data) ((void)(pdev), (void)(data))
++#define platform_driver_register(drv) (0)
++#define platform_driver_unregister(drv) ((void)(drv))
++struct device_driver_stub {
++	const char *name;
++	const struct of_device_id *of_match_table;
++};
++struct platform_driver {
++	int (*probe)(struct platform_device *);
++	void (*remove)(struct platform_device *);
++	struct device_driver_stub driver;
++};
++#define module_platform_driver(drv) \
++	static void *drv##_unused = (void *)&(drv)
++#define MODULE_DEVICE_TABLE(table, entries) \
++	static const void *table##_##entries##_unused = (const void *)(entries)
++#define MODULE_DESCRIPTION(desc) typedef int module_desc_unused_##__LINE__
++#define MODULE_LICENSE(lic) typedef int module_lic_unused_##__LINE__
++#define MODULE_PARM_DESC(a, b) ((void)0)
++
++/*
++ * sysfs stubs: behave like the kernel helper — write at most one page and
++ * return the length that would be written (excluding the trailing NUL).
++ * PAGE_SIZE-sized buffers are the norm, so this matches kernel behaviour
++ * for the test's buffers.
++ */
++static inline int sysfs_emit(char *buf, const char *fmt, ...)
++{
++	va_list ap;
++	int ret;
++
++	va_start(ap, fmt);
++	ret = vsnprintf(buf, (size_t)PAGE_SIZE, fmt, ap);
++	va_end(ap);
++	return ret;
++}
++
++#define sysfs_create_group(kobj, grp) (0)
++#define sysfs_remove_group(kobj, grp) ((void)0)
++
++struct device_attribute;
++/* mode is recorded so tests can assert the 0400 root-only permission. */
++struct attribute { const char *name; int mode; };
++struct attribute_group { struct attribute **attrs; };
++struct kobject;
++typedef ssize_t (*show_fn)(struct device *, struct device_attribute *, char *);
++typedef void (*store_fn)(struct device *, struct device_attribute *,
++			 const char *, size_t);
++
++struct device_attribute {
++	struct attribute attr;
++	show_fn show;
++};
++
++#define __ATTR(_name, _mode, _show, _store) \
++	{ .attr = { .name = #_name, .mode = (_mode) }, .show = (_show) }
++#define DEVICE_ATTR_RO(_name) \
++	static struct device_attribute dev_attr_##_name = \
++		__ATTR(_name, 0444, _name##_show, NULL)
++
++#endif /* BCL_RO_HOSTSTUB_H */
+diff --git a/drivers/power/supply/pmi8994_bcl_readonly.c b/drivers/power/supply/pmi8994_bcl_readonly.c
+new file mode 100644
+index 000000000..6b20ed87e
+--- /dev/null
++++ b/drivers/power/supply/pmi8994_bcl_readonly.c
+@@ -0,0 +1,624 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * PMI8994 BCL fg_user_adc read-only battery sample module (experimental).
++ *
++ * Vendor reference: LineageOS android_kernel_lge_bullhead commit
++ * bb444cc45bd3663e0a37716996605fa04c2f00d0, drivers/power/bcl_peripheral.c.
++ *
++ * What this module does, per attribute read:
++ * - Registers as platform driver under compatible
++ *   "qcom,pmi8994-bcl-readonly" on the PMI8994 SID 2 fg_user_adc child node
++ *   (bcl@4200 in the vendor msm-pmi8994.dtsi).
++ * - Uses the parent PMIC regmap and checks the parent topology exactly like
++ *   the already built read-only FG snapshot module (fg-readonly-20261218):
++ *   parent bus id "0-02", node name "pmic@2", PMI8994 compatible, and the
++ *   regmap identity/geometry checks (regmap_get_device == dev->parent,
++ *   val_bytes == 1, reg_stride == 1).
++ * - Each channel attribute (bcl_vbat_raw / bcl_ibat_raw) performs ONE
++ *   3-byte consecutive regmap_bulk_read starting at its VALUE register
++ *   (0x4254 or 0x4255), mirroring the vendor bcl_read_vbat/bcl_read_ibat
++ *   single-shot read; it accepts the sample only when bytes[0] == bytes[2]
++ *   (value byte equals copy byte), then reports (int8_t)bytes[0]. Unlike
++ *   the vendor loop, a mismatch is reported immediately as -EIO instead of
++ *   being retried; the vendor retries up to BCL_READ_RETRY_LIMIT (3) and
++ *   then also fails (-ENODEV). bytes[1] (the incidental middle register)
++ *   is read but never interpreted.
++ * - bcl_bytes reports ONE joint snapshot: both channels' 3-byte reads
++ *   back to back. The two reads are sequential, NOT atomic; the file
++ *   output states this explicitly. Every displayed byte comes from an
++ *   actual read; no field is ever printed without having been read.
++ * - bcl_vbat_uv / bcl_ibat_ua take a fresh raw sample exactly like the
++ *   raw attributes, then read the calibration bytes the vendor
++ *   bcl_calibrate() needs (L818-863) fresh from the device on the same
++ *   access: vbat reads BCL_V_GAIN_BAT (0x4260); ibat reads
++ *   BCL_I_SENSE_SRC (0x4265) and then ONLY the selected pair — bit0 set
++ *   -> BCL_I_GAIN_RSENSE/BCL_I_OFFSET_RSENSE (0x4261/0x4262), clear ->
++ *   BCL_I_GAIN_BATFET/BCL_I_OFFSET_BATFET (0x4263/0x4264). Nothing is
++ *   cached, nothing is written, nothing is defaulted: any failed read
++ *   returns that error unchanged and nothing is printed.
++ * - bcl_snapshot answers the DEVICE-LOADTEST-RESULT.md pairing erratum
++ *   (user-space "cat raw" then "cat ua" observes two different samples
++ *   under load): one attribute read takes ONE 3-byte bulk read per
++ *   channel (VBAT then IBAT, same val[0]==val[2] rule), then reads the
++ *   needed calibration bytes fresh inside this same access, and converts
++ *   EXACTLY the raw bytes it prints, so the printed vbat_uv/ibat_ua can
++ *   never come from a different sample than the printed
++ *   vbat_raw/ibat_raw. The two channel reads are still sequential SPMI
++ *   transactions (VBAT and IBAT are not captured in a single bus
++ *   operation); the pairing is between each raw and its converted
++ *   value, not between the two channels. Any failure returns the errno
++ *   and nothing is printed.
++ * - The conversion is the vendor chain (convert_adc_to_vbat_val L201-213,
++ *   convert_adc_to_ibat_val L231-244) with the bullhead DT constants
++ *   (scaling_factor=39000, gain 1/128, offset 1200/1, BCL_CONSTANT_NUM=32)
++ *   and a widened s64 carrier so no intermediate can overflow; the
++ *   division order/position is kept. Result units follow vendor usage:
++ *   microvolts / microamps. The sign convention and zero point of the net
++ *   current are NOT established by the vendor source.
++ * - Every attribute read is a sequence of separate SPMI transactions; the
++ *   sample and its calibration bytes are NOT an atomic snapshot.
++ * - There is no polling, no IRQ, no delayed work, no caching and no error
++ *   masking; any register read failure returns the error.
++ * - Attributes are root-only (0400). The raw attributes make no unit
++ *   claim; only bcl_vbat_uv / bcl_ibat_ua carry the vendor conversion and
++ *   only with calibration bytes read from the device on that access.
++ *
++ * What this module never does:
++ * - No regmap write, no MONITOR_EN (0x4246), no threshold (0x4258-0x425b,
++ *   0x4266-0x4269) or PON spare work, no IRQ, no boost/OTG interaction,
++ *   no DT modification, no polling.
++ * - Data freshness is not guaranteed: the vendor source provides no
++ *   guarantee that samples update while monitoring is disabled, and this
++ *   module does not enable anything.
++ *
++ * Known limits (see RESULT.md): per-address SPMI read side effects were not
++ * audited; calibration bytes are read as-is, their staleness/update rate
++ * and the ibat sign convention/zero point are unverified.
++ */
++
++#ifdef BCL_RO_HOST_IMPLEMENTATION
++/* Host test build: skip the kernel includes; the stub supplies everything. */
++#else
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_device.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/sysfs.h>
++#include <linux/device.h>
++#endif
++
++#include "bcl_readonly_core.h"
++#include "bcl_readonly_regs.h"
++
++#ifdef BCL_RO_HOST_IMPLEMENTATION
++/* Host test build: provide the stub environment instead of linux headers. */
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include "bcl_ro_hoststub.h"
++#endif
++
++#define BCL_RO_PARENT_BUS_ID "0-02"
++#define BCL_RO_PARENT_NODE_NAME "pmic@2"
++#define BCL_RO_PARENT_COMPATIBLE "qcom,pmi8994"
++
++struct bcl_ro_dev {
++	struct regmap *regmap;
++	struct device *dev;
++};
++
++/* Read 3 consecutive bytes starting at addr (regmap_bulk_read, no retry). */
++static int bcl_ro_read3(struct bcl_ro_dev *bcl, unsigned int addr,
++			struct bcl_channel_bytes *out)
++{
++	int ret;
++
++	if (!bcl_ro_addr_allowed(addr))
++		return -EINVAL;
++	ret = regmap_bulk_read(bcl->regmap, addr, out->bytes,
++			       BCL_RO_READ_LEN);
++	if (ret)
++		return ret;
++	return 0;
++}
++
++/*
++ * Read ONE calibration byte (vendor bcl_read_register L153 -> 1-byte
++ * bcl_read_multi_register L134) into an s32 as (int8_t)byte, exactly like
++ * the vendor's int8_t val. Whitelist-checked before the bus; no retry.
++ */
++static int bcl_ro_read_calib(struct bcl_ro_dev *bcl, unsigned int addr,
++			     s32 *out)
++{
++	u8 byte = 0;
++	int ret;
++
++	if (!bcl_ro_addr_allowed(addr))
++		return -EINVAL;
++	ret = regmap_bulk_read(bcl->regmap, addr, &byte, 1);
++	if (ret)
++		return ret;
++	*out = (s32)(s8)byte;
++	return 0;
++}
++
++/*
++ * One vendor-style single-shot read of one channel: 3 bytes at the value
++ * register, accept only when value byte == copy byte, value = (s8)value.
++ * Returns 0 with *raw set, a regmap error, or -EIO on mismatch.
++ */
++static int bcl_ro_channel_read(struct bcl_ro_dev *bcl, unsigned int value_addr,
++			       s32 *raw)
++{
++	struct bcl_channel_bytes bytes = { { 0, 0, 0 } };
++	int ret;
++
++	ret = bcl_ro_read3(bcl, value_addr, &bytes);
++	if (ret)
++		return ret;
++	ret = bcl_decode_channel(bytes.bytes, raw);
++	if (ret != BCL_SAMPLE_OK)
++		return -EIO;
++	return 0;
++}
++
++static int bcl_ro_check_parent(struct device *dev)
++{
++	struct device *parent = dev->parent;
++
++	if (!parent || strcmp(dev_name(parent), BCL_RO_PARENT_BUS_ID))
++		return -ENODEV;
++	if (!parent->of_node ||
++	    strcmp(kbasename(of_node_full_name(parent->of_node)),
++		   BCL_RO_PARENT_NODE_NAME))
++		return -ENODEV;
++	if (of_property_match_string(parent->of_node, "compatible",
++				     BCL_RO_PARENT_COMPATIBLE) < 0)
++		return -ENODEV;
++	return 0;
++}
++
++static int bcl_ro_check_regmap(struct device *dev, struct regmap *map)
++{
++	if (!map || regmap_get_device(map) != dev->parent ||
++	    regmap_get_val_bytes(map) != 1 || regmap_get_reg_stride(map) != 1)
++		return -ENODEV;
++	return 0;
++}
++
++static ssize_t bcl_ro_snapshot_bytes(struct bcl_ro_dev *bcl, char *buf);
++
++/*
++ * Vendor-order voltage conversion input: fresh VBAT sample (3-byte rule)
++ * then fresh BCL_V_GAIN_BAT. Neither is cached. Both reads go through the
++ * whitelist; any failure is returned unchanged and *uv is left untouched.
++ */
++static int bcl_ro_vbat_uv(struct bcl_ro_dev *bcl, s64 *uv)
++{
++	s32 raw = 0;
++	struct bcl_calib calib;
++	int ret;
++
++	ret = bcl_ro_channel_read(bcl, BCL_RO_REG_VBAT_VALUE, &raw);
++	if (ret)
++		return ret;
++	ret = bcl_ro_read_calib(bcl, BCL_RO_REG_V_GAIN_BAT, &calib.gain_v);
++	if (ret)
++		return ret;
++	*uv = bcl_convert_vbat_uv(raw, calib.gain_v);
++	return 0;
++}
++
++/*
++ * Vendor-order current conversion input (bcl_calibrate L818-863): fresh
++ * IBAT sample, then BCL_I_SENSE_SRC, then ONLY the pair bit0 selects —
++ * set -> RSENSE gain/offset (0x4261/0x4262), clear -> BATFET (0x4263/0x4264).
++ * The unselected pair is never read. Nothing is cached; any failure is
++ * returned unchanged and *ua is left untouched.
++ */
++static int bcl_ro_ibat_ua(struct bcl_ro_dev *bcl, s64 *ua)
++{
++	s32 raw = 0;
++	s32 i_src = 0;
++	s32 gain_i = 0;
++	s32 offset_i = 0;
++	struct bcl_calib calib;
++	unsigned int gain_addr;
++	unsigned int offset_addr;
++	int ret;
++
++	ret = bcl_ro_channel_read(bcl, BCL_RO_REG_IBAT_VALUE, &raw);
++	if (ret)
++		return ret;
++	ret = bcl_ro_read_calib(bcl, BCL_RO_REG_I_SENSE_SRC, &i_src);
++	if (ret)
++		return ret;
++	/* Vendor L829/L837 selection rule (pure helper, pinned by host test). */
++	ret = bcl_calib_select(i_src, &gain_addr, &offset_addr);
++	if (ret)
++		return -EINVAL;
++	ret = bcl_ro_read_calib(bcl, gain_addr, &gain_i);
++	if (ret)
++		return ret;
++	ret = bcl_ro_read_calib(bcl, offset_addr, &offset_i);
++	if (ret)
++		return ret;
++	/*
++	 * The ibat path needs no voltage gain: vendor bcl_calibrate() reads
++	 * BCL_V_GAIN_BAT once for the voltage params (L845-850) and the
++	 * current conversion never touches it (L238-242), so pass 0 rather
++	 * than reading 0x4260 here (no extra bus access).
++	 */
++	ret = bcl_calib_decode(i_src, 0, gain_i, offset_i, &calib);
++	if (ret)
++		return -EINVAL;
++	*ua = bcl_convert_ibat_ua(raw, calib.gain_i, calib.offset_i);
++	return 0;
++}
++
++static ssize_t bcl_vbat_raw_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct bcl_ro_dev *bcl = dev_get_drvdata(dev);
++	s32 v = -1;
++	int ret;
++
++	(void)attr;
++	(void)buf;
++	ret = bcl_ro_channel_read(bcl, BCL_RO_REG_VBAT_VALUE, &v);
++	if (ret)
++		return (ssize_t)ret;
++	return sysfs_emit(buf, "%d\n", v);
++}
++
++static ssize_t bcl_ibat_raw_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct bcl_ro_dev *bcl = dev_get_drvdata(dev);
++	s32 v = -1;
++	int ret;
++
++	(void)attr;
++	ret = bcl_ro_channel_read(bcl, BCL_RO_REG_IBAT_VALUE, &v);
++	if (ret)
++		return (ssize_t)ret;
++	return sysfs_emit(buf, "%d\n", v);
++}
++
++static ssize_t bcl_vbat_uv_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct bcl_ro_dev *bcl = dev_get_drvdata(dev);
++	s64 uv = 0;
++	int ret;
++
++	(void)attr;
++	ret = bcl_ro_vbat_uv(bcl, &uv);
++	if (ret)
++		return (ssize_t)ret;
++	return sysfs_emit(buf, "%lld\n", uv);
++}
++
++static ssize_t bcl_ibat_ua_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct bcl_ro_dev *bcl = dev_get_drvdata(dev);
++	s64 ua = 0;
++	int ret;
++
++	(void)attr;
++	ret = bcl_ro_ibat_ua(bcl, &ua);
++	if (ret)
++		return (ssize_t)ret;
++	return sysfs_emit(buf, "%lld\n", ua);
++}
++
++static ssize_t bcl_bytes_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct bcl_ro_dev *bcl = dev_get_drvdata(dev);
++
++	(void)attr;
++	return bcl_ro_snapshot_bytes(bcl, buf);
++}
++
++/*
++ * Raw calibration bytes (vendor bcl_calibrate L818-863), all six read fresh
++ * on every access: V gain (0x4260), RSENSE gain/offset (0x4261/0x4262),
++ * BATFET gain/offset (0x4263/0x4264), I_SENSE_SRC (0x4265). Reports the
++ * signed byte values and the resulting vendor gain factors so an operator
++ * can tell programmed calibration from unprogrammed fill (all 0x00/0xff).
++ * Read-only; nothing is cached or written.
++ */
++static ssize_t bcl_calib_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct bcl_ro_dev *bcl = dev_get_drvdata(dev);
++	s32 v_gain = 0, rs_gain = 0, rs_off = 0, bf_gain = 0, bf_off = 0, i_src = 0;
++	s32 gain_i, offset_i;
++	int ret;
++
++	(void)attr;
++	ret = bcl_ro_read_calib(bcl, BCL_RO_REG_V_GAIN_BAT, &v_gain);
++	if (ret)
++		return (ssize_t)ret;
++	ret = bcl_ro_read_calib(bcl, BCL_RO_REG_I_GAIN_RSENSE, &rs_gain);
++	if (ret)
++		return (ssize_t)ret;
++	ret = bcl_ro_read_calib(bcl, BCL_RO_REG_I_OFFSET_RSENSE, &rs_off);
++	if (ret)
++		return (ssize_t)ret;
++	ret = bcl_ro_read_calib(bcl, BCL_RO_REG_I_GAIN_BATFET, &bf_gain);
++	if (ret)
++		return (ssize_t)ret;
++	ret = bcl_ro_read_calib(bcl, BCL_RO_REG_I_OFFSET_BATFET, &bf_off);
++	if (ret)
++		return (ssize_t)ret;
++	ret = bcl_ro_read_calib(bcl, BCL_RO_REG_I_SENSE_SRC, &i_src);
++	if (ret)
++		return (ssize_t)ret;
++
++	if (i_src & 0x01) {
++		gain_i = rs_gain;
++		offset_i = rs_off;
++	} else {
++		gain_i = bf_gain;
++		offset_i = bf_off;
++	}
++
++	return sysfs_emit(buf,
++		"v_gain_bat=%d rsense_gain=%d rsense_offset=%d "
++		"batfet_gain=%d batfet_offset=%d i_sense_src=0x%02x\n"
++		"selected=%s gain_i=%d offset_i=%d "
++		"vbat_factor_pct=%lld ibat_factor_pct=%lld ibat_offset_ua=%lld\n"
++		"note=calibration-bytes-as-read factor=100+gain*32/128 "
++		"unprogrammed-fill-not-detected\n",
++		v_gain, rs_gain, rs_off, bf_gain, bf_off, (unsigned int)i_src & 0xff,
++		(i_src & 0x01) ? "rsense" : "batfet", gain_i, offset_i,
++		100 + (s64)(BCL_GAIN_FACTOR_NUM * v_gain) * BCL_CONSTANT_NUM
++			/ BCL_GAIN_FACTOR_DEN,
++		100 + (s64)(BCL_GAIN_FACTOR_NUM * gain_i) * BCL_CONSTANT_NUM
++			/ BCL_GAIN_FACTOR_DEN,
++		(s64)BCL_OFFSET_FACTOR_NUM * offset_i / BCL_OFFSET_FACTOR_DEN);
++}
++
++/*
++ * Shared implementation of the joint snapshot used by bcl_bytes_show and
++ * the host test: two sequential 3-byte bulk reads, every displayed byte
++ * comes from an actual read, non-atomicity is stated in the output.
++ * Returns the number of bytes written (a sysfs show length) or a negative
++ * errno; on any error path nothing is written to the buffer.
++ */
++static ssize_t bcl_ro_snapshot_bytes(struct bcl_ro_dev *bcl, char *buf)
++{
++	struct bcl_channel_bytes vbat = { { 0, 0, 0 } };
++	struct bcl_channel_bytes ibat = { { 0, 0, 0 } };
++	ssize_t len;
++	int ret;
++
++	/* One joint snapshot: two sequential 3-byte reads, NOT atomic. */
++	ret = bcl_ro_read3(bcl, BCL_RO_REG_VBAT_VALUE, &vbat);
++	if (ret)
++		return ret;
++	ret = bcl_ro_read3(bcl, BCL_RO_REG_IBAT_VALUE, &ibat);
++	if (ret)
++		return ret;
++	len = sysfs_emit(buf,
++			 "vbat_value=0x%02x vbat_mid=0x%02x vbat_copy=0x%02x "
++			 "ibat_value=0x%02x ibat_mid=0x%02x ibat_copy=0x%02x\n"
++			 "note=two-sequential-bulk-reads-not-atomic "
++			 "vendor-val0-signed-no-unit-claim "
++			 "data-not-guaranteed-refreshed\n",
++			 vbat.bytes[0], vbat.bytes[1], vbat.bytes[2],
++			 ibat.bytes[0], ibat.bytes[1], ibat.bytes[2]);
++	if (len < 0)
++		return -EIO;
++	return len;
++}
++
++/*
++ * bcl_snapshot: ONE paired sample per attribute read (see the module
++ * header and RESULT.md). Both channels are sampled with one 3-byte bulk
++ * read each, back to back, with the same accept rule as the raw
++ * attributes; the calibration bytes are then read fresh inside this
++ * same access and the vendor conversion helpers are applied to EXACTLY
++ * the raw bytes printed below, removing the read-to-read skew
++ * between each raw attribute and its converted value. The two
++ * channel reads are sequential (not one bus operation); on any
++ * failure the errno is returned and nothing is printed.
++ */
++static ssize_t bcl_ro_snapshot_paired(struct bcl_ro_dev *bcl, char *buf)
++{
++	struct bcl_channel_bytes vbat = { { 0, 0, 0 } };
++	struct bcl_channel_bytes ibat = { { 0, 0, 0 } };
++	unsigned int gain_addr = 0;
++	unsigned int offset_addr = 0;
++	struct bcl_calib calib;
++	s32 vbat_raw = 0;
++	s32 ibat_raw = 0;
++	s32 gain_v = 0;
++	s32 i_src = 0;
++	s32 gain_i = 0;
++	s32 offset_i = 0;
++	s64 vbat_uv;
++	s64 ibat_ua;
++	ssize_t len;
++	int ret;
++
++	/* One 3-byte bulk read per channel, back to back (vendor rule). */
++	ret = bcl_ro_read3(bcl, BCL_RO_REG_VBAT_VALUE, &vbat);
++	if (ret)
++		return ret;
++	ret = bcl_decode_channel(vbat.bytes, &vbat_raw);
++	if (ret != BCL_SAMPLE_OK)
++		return -EIO;
++	ret = bcl_ro_read3(bcl, BCL_RO_REG_IBAT_VALUE, &ibat);
++	if (ret)
++		return ret;
++	ret = bcl_decode_channel(ibat.bytes, &ibat_raw);
++	if (ret != BCL_SAMPLE_OK)
++		return -EIO;
++
++	/* Calibration bytes read fresh inside this same attribute access. */
++	ret = bcl_ro_read_calib(bcl, BCL_RO_REG_V_GAIN_BAT, &gain_v);
++	if (ret)
++		return ret;
++	ret = bcl_ro_read_calib(bcl, BCL_RO_REG_I_SENSE_SRC, &i_src);
++	if (ret)
++		return ret;
++	/* Vendor L829/L837 selection rule (same helper as bcl_ro_ibat_ua). */
++	ret = bcl_calib_select(i_src, &gain_addr, &offset_addr);
++	if (ret)
++		return -EINVAL;
++	ret = bcl_ro_read_calib(bcl, gain_addr, &gain_i);
++	if (ret)
++		return ret;
++	ret = bcl_ro_read_calib(bcl, offset_addr, &offset_i);
++	if (ret)
++		return ret;
++
++	/*
++	 * Convert exactly the raw bytes decoded above with the same
++	 * helpers as bcl_vbat_uv / bcl_ibat_ua (no new conversion path).
++	 * The ibat path needs no voltage gain, hence 0 (see
++	 * bcl_ro_ibat_ua for the vendor justification).
++	 */
++	vbat_uv = bcl_convert_vbat_uv(vbat_raw, gain_v);
++	ret = bcl_calib_decode(i_src, 0, gain_i, offset_i, &calib);
++	if (ret)
++		return -EINVAL;
++	ibat_ua = bcl_convert_ibat_ua(ibat_raw, calib.gain_i, calib.offset_i);
++
++	len = sysfs_emit(buf,
++			 "vbat_raw=%d vbat_uv=%lld ibat_raw=%d ibat_ua=%lld\n"
++			 "vbat_mid=0x%02x vbat_copy=0x%02x "
++			 "ibat_mid=0x%02x ibat_copy=0x%02x\n"
++			 "v_gain=%d i_sense_src=0x%02x sel_gain=%d "
++			 "sel_offset=%d sel=%s\n"
++			 "note=paired-single-read "
++			 "uv-ua-from-same-raw-bytes-as-printed "
++			 "not-atomic-across-channels "
++			 "data-not-guaranteed-refreshed\n",
++			 vbat_raw, vbat_uv, ibat_raw, ibat_ua,
++			 vbat.bytes[1], vbat.bytes[2],
++			 ibat.bytes[1], ibat.bytes[2],
++			 gain_v, (unsigned int)i_src & 0xff,
++			 gain_i, offset_i,
++			 (i_src & 0x01) ? "rsense" : "batfet");
++	if (len < 0)
++		return -EIO;
++	return len;
++}
++
++static ssize_t bcl_snapshot_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct bcl_ro_dev *bcl = dev_get_drvdata(dev);
++
++	(void)attr;
++	return bcl_ro_snapshot_paired(bcl, buf);
++}
++
++/* Root-only attributes: 0400, owner read, no write. */
++static struct device_attribute dev_attr_bcl_vbat_raw =
++	__ATTR(bcl_vbat_raw, 0400, bcl_vbat_raw_show, NULL);
++static struct device_attribute dev_attr_bcl_ibat_raw =
++	__ATTR(bcl_ibat_raw, 0400, bcl_ibat_raw_show, NULL);
++static struct device_attribute dev_attr_bcl_bytes =
++	__ATTR(bcl_bytes, 0400, bcl_bytes_show, NULL);
++static struct device_attribute dev_attr_bcl_vbat_uv =
++	__ATTR(bcl_vbat_uv, 0400, bcl_vbat_uv_show, NULL);
++static struct device_attribute dev_attr_bcl_ibat_ua =
++	__ATTR(bcl_ibat_ua, 0400, bcl_ibat_ua_show, NULL);
++static struct device_attribute dev_attr_bcl_calib =
++	__ATTR(bcl_calib, 0400, bcl_calib_show, NULL);
++static struct device_attribute dev_attr_bcl_snapshot =
++	__ATTR(bcl_snapshot, 0400, bcl_snapshot_show, NULL);
++
++static struct attribute *bcl_ro_attrs[] = {
++	&dev_attr_bcl_vbat_raw.attr,
++	&dev_attr_bcl_ibat_raw.attr,
++	&dev_attr_bcl_bytes.attr,
++	&dev_attr_bcl_vbat_uv.attr,
++	&dev_attr_bcl_ibat_ua.attr,
++	&dev_attr_bcl_calib.attr,
++	&dev_attr_bcl_snapshot.attr,
++	NULL,
++};
++
++static const struct attribute_group bcl_ro_attr_group = {
++	.attrs = bcl_ro_attrs,
++};
++
++static int bcl_ro_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct bcl_ro_dev *bcl;
++	const __be32 *reg;
++	u32 base;
++	int ret;
++
++	if (!of_device_is_compatible(dev->of_node,
++				     "qcom,pmi8994-bcl-readonly"))
++		return -ENODEV;
++	ret = bcl_ro_check_parent(dev);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "unexpected BCL parent topology\n");
++
++	reg = of_get_address(dev->of_node, 0, NULL, NULL);
++	if (!reg)
++		return dev_err_probe(dev, -EINVAL,
++				     "missing bcl base address\n");
++	base = be32_to_cpup(reg);
++	if (base != BCL_FG_USER_ADC_BASE)
++		return dev_err_probe(dev, -ERANGE,
++				     "unexpected bcl base 0x%x\n", base);
++
++	bcl = devm_kzalloc(dev, sizeof(*bcl), GFP_KERNEL);
++	if (!bcl)
++		return -ENOMEM;
++	bcl->dev = dev;
++	bcl->regmap = dev_get_regmap(dev->parent, NULL);
++	ret = bcl_ro_check_regmap(dev, bcl->regmap);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "parent PMIC regmap unavailable or mismatched\n");
++
++	platform_set_drvdata(pdev, bcl);
++	ret = sysfs_create_group(&dev->kobj, &bcl_ro_attr_group);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to create bcl sysfs files\n");
++
++	dev_info(dev, "read-only BCL fg_user_adc sampling ready\n");
++	return 0;
++}
++
++static void bcl_ro_remove(struct platform_device *pdev)
++{
++	(void)pdev;
++	sysfs_remove_group(&pdev->dev.kobj, &bcl_ro_attr_group);
++}
++
++static const struct of_device_id bcl_ro_of_match[] = {
++	{ .compatible = "qcom,pmi8994-bcl-readonly" },
++	{ { 0 } }
++};
++MODULE_DEVICE_TABLE(of, bcl_ro_of_match);
++
++static struct platform_driver bcl_ro_driver = {
++	.probe = bcl_ro_probe,
++	.remove = bcl_ro_remove,
++	.driver = {
++		.name = "pmi8994-bcl-readonly",
++		.of_match_table = bcl_ro_of_match,
++	},
++};
++module_platform_driver(bcl_ro_driver);
++
++MODULE_DESCRIPTION("Read-only PMI8994 BCL fg_user_adc battery sampling");
++MODULE_LICENSE("GPL");
+-- 
+2.56.1
+

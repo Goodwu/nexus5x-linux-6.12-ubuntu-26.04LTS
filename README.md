@@ -5,7 +5,8 @@ This repository is a Debian 13 Trixie ARM64 project for the LG Nexus 5X (bullhea
 The fork inherits the upstream Linux **6.12.112** kernel work and its device support materials. Debian runs headless, with its ext4 root filesystem at `/linux` on the phone's userdata partition, mounted read/write. Android and Debian therefore share userdata storage. This is an experimental device project; the Debian root filesystem build and installation on the phone do not yet have a complete, reproducible procedure. Do not treat the inherited Ubuntu scripts as a Debian one-click build.
 
 - [Debian setup and current instructions](debian/README.md)
-- [Local kernel patches and their status](local-patches/README.md)
+- [Local patches 0026–0038 and their status](patches/README.local.md)
+- [Baseline kernel configuration and module set](config/README.md)
 - [Upstream README (Ubuntu 26.04 experiment)](docs/upstream-README.md)
 
 ## What has been tested
@@ -37,13 +38,23 @@ At the LK menu, **Volume Up selects Linux**, **Volume Down selects Android**, an
 
 The upstream project contains the Linux 6.12.112 kernel/device work, source-fetching and build scripts, and extensive Ubuntu 26.04 experiment notes. The original Ubuntu README, with its feature table, the description of every kernel patch and the attribution of patches borrowed from [oneplus2-mainline](https://github.com/luvingiane/oneplus2-mainline), is kept unchanged at [docs/upstream-README.md](docs/upstream-README.md). Its Ubuntu instructions and tools are retained as historical upstream material; they do not document a Debian root build or Debian installation workflow for this fork.
 
-The upstream build scripts reset/clean generated trees and build the upstream RAM-boot image. They do not by themselves create and install the Debian root filesystem described here. Treat inherited commands and artifacts according to their original Ubuntu/RAM-boot context, and check the linked Debian and local-patches notes for the current state. Patch files being present in the repository must not be taken as proof that the current Debian build automatically applies them.
+The upstream build scripts reset/clean generated trees and build the upstream RAM-boot image. They do not by themselves create and install the Debian root filesystem described here. Treat inherited commands and artifacts according to their original Ubuntu/RAM-boot context, and check the linked Debian and local patch notes for the current state. This fork's own patches (`patches/0026`–`0038`) are applied automatically by `scripts/prepare-kernel.sh`; see [patches/README.local.md](patches/README.local.md) for what each group does and what has actually been verified.
+
+The follow-on baseline is the full trim-derived configuration in
+[`config/baseline.config`](config/baseline.config), built by
+[`scripts/build-kernel.sh`](scripts/build-kernel.sh). It keeps the trim
+charging/RTC, USB NCM and ath10k support, and adds the Bluetooth LE/UHID,
+ASIX USB NIC, three read-only charging modules, and minimal nftables modules
+needed by the later work. The 2026-12-20 offline build produced Image.gz and
+422 modules with exit code 0. This is a reproducible compile baseline, not a
+device-tested combined image: the individual Bluetooth, Wi-Fi, charging, RTC
+and RPM observations came from earlier kernel combinations.
 
 Important inherited hardware limitations remain:
 
 - The two Cortex-A57 cores join late and run without Spectre-v2 mitigation and A57 errata workarounds; erratum 832075 can rarely hang a core.
 - There is no IOMMU support for the GPU. The GPU uses a contiguous memory carveout, and a process allowed to submit GPU work can access all system RAM.
 - The RPM/SMD timeout can leave RPM-backed regulators unavailable at boot, as described above.
-- Bluetooth, modem, audio, camera, sensors, battery/charging, and RTC support are not established by the inherited upstream work; RTC has a separate local patch series with its own test record (see [local-patches/README.md](local-patches/README.md)).
+- Bluetooth, modem, audio, camera, sensors, battery/charging, and RTC support are not established by the inherited upstream work; RTC, USB instrumentation, read-only charging drivers and an experimental RPM clock change are carried by this fork's patch series `patches/0026`–`0038` with their own test records (see [patches/README.local.md](patches/README.local.md)). Bluetooth DTS support lives in the `dts/` directory.
 
 The project remains experimental. The status above distinguishes device observations from inherited source and documented design; untested behavior should not be treated as working.

@@ -4,7 +4,10 @@ set -euo pipefail
 TOP=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$TOP/downloads" "$TOP/src"
 cd "$TOP/downloads"
-[ -f linux-6.12.112.tar.xz ] || curl -fLO https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.112.tar.xz
+KERNEL_TARBALL=linux-6.12.112.tar.xz
+KERNEL_SHA256=164dc9d1f6c93c61a15e1f071c48379b467f2b17c469cce7223471968208ed03
+[ -f "$KERNEL_TARBALL" ] || curl -fLO "https://cdn.kernel.org/pub/linux/kernel/v6.x/$KERNEL_TARBALL"
+printf '%s  %s\n' "$KERNEL_SHA256" "$KERNEL_TARBALL" | sha256sum -c -
 [ -f busybox-1.36.1.tar.bz2 ] || curl -fLO https://busybox.net/downloads/busybox-1.36.1.tar.bz2
 # Wi-Fi: the QCA6174's ath10k firmware (linux-firmware, with its licence
 # notice) and the signed regulatory database (wireless-regdb). The board data

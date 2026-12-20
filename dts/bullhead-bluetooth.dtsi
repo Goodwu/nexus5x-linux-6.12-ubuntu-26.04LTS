@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Bullhead QCA6174 Bluetooth over BLSP2 UART2.
+ *
+ * The local 32.768 kHz fixed clock is an hci_qca API model only. Existing
+ * Bullhead DTS describes sleep_clk as 32.764 kHz; the physical route/output
+ * used by BT is not established here. GPIO18 is intentionally untouched.
+ */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+
+/ {
+	aliases {
+		serial1 = &blsp2_uart2;
+	};
+
+	clocks {
+		qca6174_bt_susclk: qca6174-bt-susclk {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+			clock-frequency = <32768>;
+			clock-output-names = "qca6174_bt_susclk_model";
+		};
+	};
+};
+
+&pm8994_gpios {
+	qca6174_bt_en_default: qca6174-bt-en-default-state {
+		pins = "gpio19";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		power-source = <PM8994_GPIO_S4>;
+		input-disable;
+		output-low;
+	};
+};
+
+&blsp2_uart2 {
+	status = "okay";
+	uart-has-rtscts;
+
+	bluetooth {
+		compatible = "qcom,qca6174-bt";
+		clocks = <&qca6174_bt_susclk>;
+		enable-gpios = <&pm8994_gpios 19 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&qca6174_bt_en_default>;
+	};
+};

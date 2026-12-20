@@ -1,0 +1,817 @@
+From 612c114c07edd2679a8c3cdd1da21fcfc54aadbf Mon Sep 17 00:00:00 2001
+From: Bullhead RTC contributors <bullhead-rtc@localhost>
+Date: Fri, 18 Dec 2026 17:05:00 +0800
+Subject: [PATCH] rtc: pm8xxx: v7 restore from PID 1 and drop fixed UTC gates
+
+v7 moves the decision to write the wall clock from a kernel worker
+thread to the global init task, and turns the two fixed absolute UTC
+gates introduced by v6 into inert constants. Relative to the v6 state
+(applying 0001-0003 of this series), the increment touches exactly the
+three RTC files drivers/rtc/Kconfig,
+drivers/rtc/bullhead-rtc-persist.c and drivers/rtc/rtc-pm8xxx.c;
+kernel/time/timekeeping.c, include/linux/timekeeping.h,
+include/linux/bullhead_rtc_persist.h, drivers/rtc/class.c,
+drivers/rtc/dev.c and drivers/rtc/Makefile are intentionally unchanged.
+
+The board-level Kconfig entries
+RTC_BULLHEAD_HCTOSYS_BOOTSTRAP_EPOCH and
+RTC_BULLHEAD_HCTOSYS_MAX_UTC become hidden (no prompt): BOOTSTRAP is
+fixed to 0 and MAX_UTC becomes a hex entry fixed to 0xffffffff. The old
+symbols stay defined so kernel/time/timekeeping.c keeps compiling
+unmodified; with these values the old bootstrap floor, the old
+bootstrap-epoch exemption and the old absolute upper bound can no
+longer reject or admit a candidate by themselves, so the fixed-gate
+behaviour is removed by configuration, not by editing timekeeping.c.
+RTC_BULLHEAD_HCTOSYS_MIN_UTC stays 1735689600 (2025-01-01T00:00:00Z)
+and RTC_BULLHEAD_HCTOSYS_WINDOW_SECONDS stays 120. The board HCTOSYS
+option now also depends on RTC_INTF_SYSFS, because the new trigger
+lives behind an RTC class sysfs attribute.
+
+The RTC device gains a write-only sysfs attribute
+/sys/class/rtc/rtc0/hctosys_try (mode 0200). Writing '1' attempts a
+one-shot restore: the store path uses mutex_trylock on the RTC ops
+lock so it can never block while holding a kernfs active reference and
+deadlock against rtc_unregister_device(); when the lock is busy it
+returns -EAGAIN so the caller can retry. Writing '0' closes this
+boot's restore opportunity. The store rejects any caller that is not
+the global init task; it neither accepts nor returns a time value.
+The permission check for the caller is unchanged from v6 semantics:
+the restore itself still runs in the kernel, but only PID 1 can
+trigger it.
+
+The kernel-side background worker no longer writes the wall clock at
+all: a late READY only makes the verified record eligible, it never
+triggers an automatic forward step. The backend also keeps a boot-wide
+closed latch; once the restore opportunity for this boot has been
+closed (timeout, terminal failure, an accepted SET, or a completed
+claim), no later READY, rebind or unregister can revive it. Closing
+does not cancel a claim that is already in flight; an in-flight claim
+still runs to its own conclusion. The five second retry budget seen by
+the initramfs helper is only a bound on how long it keeps retrying
+-EAGAIN; a single store call can still take longer than that to
+finish.
+
+The claim interface now binds the verified record to the pinned
+PID 1 root path and generation observed when the record was loaded,
+and re-checks the current root before consuming the restore
+eligibility, so a record loaded from a different root or generation is
+not used. A persisted raw anchor of zero is now rejected (raw == 0),
+and the pre-existing raw_now < raw_anchor regression check is applied
+first and marks the record invalid via the backend mark_invalid latch
+before the raw == 0 check.
+
+This commit contains no Signed-off-by: the v6 series deliberately
+ships without one, and this increment keeps that convention. Use of
+the series in a form that requires DCO sign-off needs a real
+contributor to add it.
+---
+ drivers/rtc/Kconfig                |  51 ++++---
+ drivers/rtc/bullhead-rtc-persist.c | 220 +++++++++++++++++++++++++--
+ drivers/rtc/rtc-pm8xxx.c           | 236 +++++++++++++++++++----------
+ 3 files changed, 391 insertions(+), 116 deletions(-)
+
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+index 2102207bd..2f301764d 100644
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -1807,26 +1807,28 @@ config RTC_BULLHEAD_PERSIST_FS_UUID
+ config RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
+ 	bool "Bullhead restore wall clock from persisted RTC"
+ 	depends on RTC_DRV_PM8XXX_BULLHEAD_PERSIST
++	depends on RTC_INTF_SYSFS
+ 	default n
+ 	help
+-	  After the first valid RTC offset record is loaded from the verified
+-	  userdata root, allow one kernel-only wall-clock advance. The timekeeper
+-	  compares and updates under its lock; any successful explicit wall-clock
+-	  update supersedes this restore. This does not change RTC_HCTOSYS,
+-	  RTC_HCTOSYS_DEVICE, or RTC_SYSTOHC.
++	  The one-shot wall-clock advance runs only on an explicit request
++	  from the global PID 1 through the rtc0 hctosys_try sysfs node, so
++	  it needs that node to exist. The timekeeper compares and updates
++	  under its lock; any successful explicit wall-clock update supersedes
++	  this restore. This does not change RTC_HCTOSYS, RTC_HCTOSYS_DEVICE,
++	  or RTC_SYSTOHC.
+ 
+ config RTC_BULLHEAD_HCTOSYS_BOOTSTRAP_EPOCH
+-	int "Observed Debian PID 1 bootstrap epoch"
++	int
+ 	depends on RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
+-	range 1 2147483647
+-	default 1776109085
++	default 0
+ 	help
+-	  The one-shot waits until realtime reaches this independently selected
+-	  Debian bootstrap epoch. The default is the observed systemd PID 1 set
+-	  of 2026-04-13 19:38:05 UTC. Only PID 1 setting a pre-floor clock to this
+-	  exact second is exempt from superseding RTC restore, within the boot
+-	  window. Reconfirm the value and PID 1 behavior for a changed root image.
+-	  It is a lower gate, not a candidate-relative future limit.
++	  Compatibility constant only. v6 used this as a bootstrap floor that
++	  PID 1 had to set exactly before the restore could proceed; the floor
++	  is removed in v7 and the value is pinned to 0 so both floor gates
++	  (now >= floor) are always true on the legal non-negative wall-clock
++	  domain. With floor 0 the PID 1 bootstrap exemption never matches,
++	  so any successful wall-clock write supersedes the restore, including
++	  PID 1's own. No prompt: do not change this value.
+ 
+ config RTC_BULLHEAD_HCTOSYS_MIN_UTC
+ 	int "Minimum accepted persisted UTC epoch"
+@@ -1838,18 +1840,18 @@ config RTC_BULLHEAD_HCTOSYS_MIN_UTC
+ 	  bound independent of the current wall clock or the candidate.
+ 
+ config RTC_BULLHEAD_HCTOSYS_MAX_UTC
+-	int "Maximum accepted persisted UTC epoch"
++	hex
+ 	depends on RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
+-	range 1 2147483647
+-	default 1807731485
++	default 0xffffffff
+ 	help
+-	  Reject candidates after this independently configured absolute epoch.
+-	  The default is 366 days after the observed bootstrap epoch, matching
+-	  the original bounded-forward proposal even when wall time starts at zero.
+-	  Set it to a later epoch to keep years-old images usable, accepting the
+-	  correspondingly wider worsening if a CRC-valid record is forged. With
+-	  the default this automatic restore becomes inapplicable after
+-	  2027-04-14 19:38:05 UTC (fail closed; it will not guess a wall clock).
++	  Hard upper bound for the candidate, equal to the U32_MAX domain of
++	  the RTC itself. v6 used a one-year absolute epoch here, which
++	  silently disabled restores on older images; v7 removes that time
++	  bound and keeps only the raw hardware limit, so every candidate the
++	  RTC domain can express passes this gate and the raw-counter and
++	  MIN_UTC checks remain the actual validity decisions. hex type so
++	  0xffffffff is accepted without a decimal-range warning; no prompt:
++	  do not change this value.
+ 
+ config RTC_BULLHEAD_HCTOSYS_WINDOW_SECONDS
+ 	int "Maximum uptime for automatic RTC wall-clock restore"
+@@ -1861,6 +1863,7 @@ config RTC_BULLHEAD_HCTOSYS_WINDOW_SECONDS
+ 	  After this many boot-seconds the one-shot cancels and never sets the
+ 	  wall clock. This bounds late restorations even if a backend read or
+ 	  workqueue scheduling is delayed.
++
+ config RTC_DRV_TEGRA
+ 	tristate "NVIDIA Tegra Internal RTC driver"
+ 	depends on ARCH_TEGRA || COMPILE_TEST
+diff --git a/drivers/rtc/bullhead-rtc-persist.c b/drivers/rtc/bullhead-rtc-persist.c
+index fb7eb5175..ad672c607 100644
+--- a/drivers/rtc/bullhead-rtc-persist.c
++++ b/drivers/rtc/bullhead-rtc-persist.c
+@@ -120,7 +120,13 @@ static bool bullhead_latch_initialized;
+ static bool bullhead_frozen;
+ static bool bullhead_raw_invalid;
+ #ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++/* Boot-wide close latch: written only under bullhead_state_lock. */
++static bool bullhead_hctosys_closed;
+ static bool bullhead_hctosys_eligible;
++/* The READY record is tied to the verified root path and backend generation. */
++static struct path bullhead_hctosys_root;
++static u64 bullhead_hctosys_root_generation;
++static bool bullhead_hctosys_root_valid;
+ #endif
+ static enum bullhead_persist_state bullhead_state;
+ static struct bullhead_rtc_persist_record bullhead_record;
+@@ -379,7 +385,8 @@ static void bullhead_load_work(struct work_struct *work)
+ 		container_of(work, struct bullhead_persist_req, work);
+ 	struct bullhead_rtc_persist *persist = req->persist;
+ 	struct bullhead_rtc_persist_record record;
+-	struct path root;
++	struct path root, old_root;
++	bool keep_root = false, drop_old_root = false;
+ 	int ret;
+ 
+ 	spin_lock(&bullhead_state_lock);
+@@ -393,7 +400,15 @@ static void bullhead_load_work(struct work_struct *work)
+ 		bullhead_req_complete(req, -EUCLEAN);
+ 		return;
+ 	}
+-	if (bullhead_state != BULLHEAD_PERSIST_UNLOADED) {
++	if (bullhead_state != BULLHEAD_PERSIST_UNLOADED &&
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	    !(bullhead_state == BULLHEAD_PERSIST_READY &&
++	      (!bullhead_hctosys_root_valid ||
++	       bullhead_hctosys_root_generation != persist->generation))
++#else
++	    true
++#endif
++	   ) {
+ 		spin_unlock(&bullhead_state_lock);
+ 		bullhead_req_complete(req, 0);
+ 		return;
+@@ -410,17 +425,37 @@ static void bullhead_load_work(struct work_struct *work)
+ 		if (root_ret)
+ 			ret = root_ret;
+ 	}
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	if (!ret) {
++		path_get(&root);
++		keep_root = true;
++	}
++#endif
+ 	path_put(&root);
+ 
+ 	spin_lock(&bullhead_state_lock);
+ 	if (!bullhead_handle_live_locked(persist) || bullhead_frozen) {
+ 		ret = bullhead_frozen ? -EUCLEAN : -ENODEV;
+ 	} else if (!ret) {
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++		if (bullhead_hctosys_root_valid) {
++			old_root = bullhead_hctosys_root;
++			drop_old_root = true;
++		}
++		bullhead_hctosys_root = root;
++		bullhead_hctosys_root_generation = persist->generation;
++		bullhead_hctosys_root_valid = true;
++		keep_root = false;
++#endif
+ 		bullhead_record = record;
+ 		bullhead_state = BULLHEAD_PERSIST_READY;
+ 		bullhead_last_load_error = 0;
+ #ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
+-		bullhead_hctosys_eligible = true;
++		/*
++		 * v7: a closed latch blocks any late READY from re-granting
++		 * the one-shot; READY itself still publishes the record.
++		 */
++		bullhead_hctosys_eligible = !bullhead_hctosys_closed;
+ 		/* The notifier must only enqueue work; see the API contract. */
+ 		if (persist->ready_fn)
+ 			persist->ready_fn(persist->ready_ctx);
+@@ -436,6 +471,12 @@ static void bullhead_load_work(struct work_struct *work)
+ 		bullhead_last_load_error = ret;
+ 	}
+ 	spin_unlock(&bullhead_state_lock);
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	if (drop_old_root)
++		path_put(&old_root);
++	if (keep_root)
++		path_put(&root);
++#endif
+ 	bullhead_req_complete(req, ret);
+ 	return;
+ 
+@@ -444,6 +485,12 @@ static void bullhead_load_work(struct work_struct *work)
+ 	if (bullhead_handle_live_locked(persist) && !bullhead_frozen)
+ 		bullhead_last_load_error = ret;
+ 	spin_unlock(&bullhead_state_lock);
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	if (drop_old_root)
++		path_put(&old_root);
++	if (keep_root)
++		path_put(&root);
++#endif
+ 	bullhead_req_complete(req, ret);
+ }
+ 
+@@ -784,6 +831,10 @@ EXPORT_SYMBOL_GPL(bullhead_rtc_persist_register);
+ void bullhead_rtc_persist_unregister(struct bullhead_rtc_persist *persist)
+ {
+ 	struct bullhead_persist_req *pending;
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	struct path old_root;
++	bool drop_root = false;
++#endif
+ 
+ 	if (!persist)
+ 		return;
+@@ -800,7 +851,20 @@ void bullhead_rtc_persist_unregister(struct bullhead_rtc_persist *persist)
+ 		if (pending->phase >= BULLHEAD_REQ_WRITE_STARTED)
+ 			bullhead_freeze_locked();
+ 	}
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	if (bullhead_hctosys_root_valid &&
++	    bullhead_hctosys_root_generation == persist->generation) {
++		old_root = bullhead_hctosys_root;
++		bullhead_hctosys_root_valid = false;
++		bullhead_hctosys_root_generation = 0;
++		drop_root = true;
++	}
++#endif
+ 	spin_unlock(&bullhead_state_lock);
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	if (drop_root)
++		path_put(&old_root);
++#endif
+ 	/*
+ 	 * cancel_delayed_work() returns true only when a pending instance was
+ 	 * cancelled before its callback ran, and it never waits; an executing
+@@ -832,6 +896,14 @@ int bullhead_rtc_persist_get(struct bullhead_rtc_persist *persist,
+ 		ret = -EUCLEAN;
+ 	else if (bullhead_raw_invalid)
+ 		ret = -ENODATA;
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	else if (bullhead_state == BULLHEAD_PERSIST_READY &&
++		 (!bullhead_hctosys_root_valid ||
++		  bullhead_hctosys_root_generation != persist->generation)) {
++		ret = bullhead_last_load_error ?: -EAGAIN;
++		revalidate = ret == -EAGAIN || ret == -EXDEV;
++	}
++#endif
+ 	else if (bullhead_state == BULLHEAD_PERSIST_READY) {
+ 		*record = bullhead_record;
+ 		ret = 0;
+@@ -851,14 +923,35 @@ int bullhead_rtc_persist_get(struct bullhead_rtc_persist *persist,
+ EXPORT_SYMBOL_GPL(bullhead_rtc_persist_get);
+ 
+ #ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++/*
++ * v7 claim: same signature as v6 (the shared header is untouched), but the
++ * backend itself re-verifies the global PID 1 root around the state-lock
++ * critical section. The caller holds the RTC ops_lock; we take no other
++ * kernel lock except the state spinlock, and all sleeping work (path
++ * lookup, xattr read, root re-walk) happens outside that lock.
++ *
++ * Sequence:
++ *   1. snapshot live/generation/record under the state lock;
++ *   2. unlock, verify the root twice (get + unchanged) and drop the refs;
++ *   3. re-lock and re-check live/generation/record identity/READY/no
++ *      pending SET/eligible/!closed, then consume the eligibility.
++ *
++ * Failures: retryable -EAGAIN only for a not-yet-loaded handle; a root
++ * verification failure clears eligibility for this boot (fail closed).
++ */
+ int bullhead_rtc_persist_hctosys_claim(
+ 	struct bullhead_rtc_persist *persist,
+ 	struct bullhead_rtc_persist_record *record)
+ {
++	struct bullhead_rtc_persist_record snap;
++	struct path root;
++	u64 gen;
+ 	int ret;
+ 
+ 	if (!persist || !record)
+ 		return -EINVAL;
++
++	/* Pre-check and snapshot before any sleeping work. */
+ 	spin_lock(&bullhead_state_lock);
+ 	if (!bullhead_handle_live_locked(persist))
+ 		ret = -ENODEV;
+@@ -866,20 +959,116 @@ int bullhead_rtc_persist_hctosys_claim(
+ 		ret = -EUCLEAN;
+ 	else if (bullhead_raw_invalid)
+ 		ret = -ENODATA;
++	else if (bullhead_hctosys_closed)
++		ret = -EALREADY;
+ 	else if (bullhead_state != BULLHEAD_PERSIST_READY)
+ 		ret = bullhead_state == BULLHEAD_PERSIST_UNLOADED ?
+ 			-EAGAIN : -ENODATA;
+-	else if (persist->commit_pending)
+-		ret = -EBUSY;
+-	else if (!bullhead_hctosys_eligible)
+-		ret = -EALREADY;
+ 	else {
+-		*record = bullhead_record;
++		gen = persist->generation;
++		snap = bullhead_record;
++		ret = -EINPROGRESS;
++	}
++	spin_unlock(&bullhead_state_lock);
++	if (ret != -EINPROGRESS)
++		return ret;
++
++	/* Step 2: sleepable root re-verification, no state lock held. */
++	ret = bullhead_get_verified_root(&root);
++	if (ret)
++		goto fail_close;
++	ret = bullhead_verify_root_unchanged(&root);
++	if (ret) {
++		path_put(&root);
++		goto fail_close;
++	}
++
++	/* Step 3: re-check and consume under the state lock. */
++	spin_lock(&bullhead_state_lock);
++	if (!bullhead_handle_live_locked(persist) ||
++	    persist->generation != gen) {
++		spin_unlock(&bullhead_state_lock);
++		path_put(&root);
++		return -ENODEV;
++	}
++	if (bullhead_hctosys_closed) {
++		spin_unlock(&bullhead_state_lock);
++		path_put(&root);
++		return -EALREADY;
++	}
++	if (!bullhead_hctosys_root_valid ||
++	    bullhead_hctosys_root_generation != gen ||
++	    bullhead_hctosys_root.mnt != root.mnt ||
++	    bullhead_hctosys_root.dentry != root.dentry) {
+ 		bullhead_hctosys_eligible = false;
+-		ret = 0;
++		bullhead_hctosys_closed = true;
++		spin_unlock(&bullhead_state_lock);
++		path_put(&root);
++		return -EXDEV;
++	}
++	if (bullhead_frozen) {
++		bullhead_hctosys_eligible = false;
++		bullhead_hctosys_closed = true;
++		spin_unlock(&bullhead_state_lock);
++		path_put(&root);
++		return -EUCLEAN;
++	}
++	if (bullhead_raw_invalid) {
++		bullhead_hctosys_eligible = false;
++		bullhead_hctosys_closed = true;
++		spin_unlock(&bullhead_state_lock);
++		path_put(&root);
++		return -ENODATA;
++	}
++	if (bullhead_state != BULLHEAD_PERSIST_READY ||
++	    bullhead_record.raw_anchor != snap.raw_anchor ||
++	    bullhead_record.offset != snap.offset) {
++		/* Record replaced after our snapshot: fail closed. */
++		bullhead_hctosys_eligible = false;
++		bullhead_hctosys_closed = true;
++		spin_unlock(&bullhead_state_lock);
++		path_put(&root);
++		return -EALREADY;
++	}
++	if (persist->commit_pending) {
++		/* A queued SET has already closed this boot's restore chance. */
++		bullhead_hctosys_eligible = false;
++		bullhead_hctosys_closed = true;
++		spin_unlock(&bullhead_state_lock);
++		path_put(&root);
++		return -EBUSY;
++	}
++	if (!bullhead_hctosys_eligible) {
++		bullhead_hctosys_closed = true;
++		spin_unlock(&bullhead_state_lock);
++		path_put(&root);
++		return -EALREADY;
+ 	}
++	/* Atomic consume and close: later READY cannot re-grant this boot. */
++	*record = bullhead_record;
++	bullhead_hctosys_eligible = false;
++	bullhead_hctosys_closed = true;
+ 	spin_unlock(&bullhead_state_lock);
+-	return ret;
++	path_put(&root);
++	return 0;
++
++fail_close:
++	/*
++	 * Close only the same live generation; never poison a rebound handle.
++	 * A cross-generation (not-live) handle keeps the latch and reports
++	 * -ENODEV so the caller knows the claim never gated this boot.
++	 */
++	spin_lock(&bullhead_state_lock);
++	if (bullhead_handle_live_locked(persist) &&
++	    persist->generation == gen) {
++		bullhead_hctosys_eligible = false;
++		bullhead_hctosys_closed = true;
++	} else {
++		ret = -ENODEV;
++	}
++	spin_unlock(&bullhead_state_lock);
++	/* A verifier's -EAGAIN is terminal because this path closed the latch. */
++	return ret == -EAGAIN ? -EIO : ret;
+ }
+ 
+ void bullhead_rtc_persist_hctosys_cancel(
+@@ -888,8 +1077,16 @@ void bullhead_rtc_persist_hctosys_cancel(
+ 	if (!persist)
+ 		return;
+ 	spin_lock(&bullhead_state_lock);
+-	if (bullhead_handle_live_locked(persist))
++	if (bullhead_handle_live_locked(persist)) {
+ 		bullhead_hctosys_eligible = false;
++		/*
++		 * v7 close latch: reached on a successful claim, a terminal
++		 * try, the timeout close ("0"), and any stop. SET and rebind
++		 * deliberately do not clear it: a SET revokes the one-shot,
++		 * but only claim/close are terminal for this boot.
++		 */
++		bullhead_hctosys_closed = true;
++	}
+ 	spin_unlock(&bullhead_state_lock);
+ }
+ 
+@@ -1007,6 +1204,7 @@ int bullhead_rtc_persist_commit(
+ #ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
+ 	/* A SET request supersedes boot restoration, even if it later fails. */
+ 	bullhead_hctosys_eligible = false;
++	bullhead_hctosys_closed = true;
+ #endif
+ 	spin_unlock(&bullhead_state_lock);
+ 
+diff --git a/drivers/rtc/rtc-pm8xxx.c b/drivers/rtc/rtc-pm8xxx.c
+index f5dc081cd..ff801e31d 100644
+--- a/drivers/rtc/rtc-pm8xxx.c
++++ b/drivers/rtc/rtc-pm8xxx.c
+@@ -6,6 +6,10 @@
+  * Copyright (c) 2023, Linaro Limited
+  */
+ #include <linux/of.h>
++#include <linux/capability.h>
++#include <linux/cred.h>
++#include <linux/device.h>
++#include <linux/pid.h>
+ #include <linux/overflow.h>
+ #include <linux/module.h>
+ #include <linux/kconfig.h>
+@@ -77,7 +81,6 @@ struct pm8xxx_rtc {
+ 	struct bullhead_rtc_persist *persist;
+ #endif
+ #ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
+-	struct delayed_work hctosys_work;
+ 	bool hctosys_stopping;
+ #endif
+ 	u32 offset;
+@@ -309,110 +312,171 @@ static int pm8xxx_rtc_read_virtual_time(struct pm8xxx_rtc *rtc_dd,
+ #endif
+ 
+ #ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
+-#define BULLHEAD_HCTOSYS_RETRY		msecs_to_jiffies(1000)
+-
+ /* Called with rtc_dd->rtc->ops_lock held; does not schedule retries itself. */
+-static int pm8xxx_rtc_hctosys_try_locked(struct pm8xxx_rtc *rtc_dd)
++static int pm8xxx_rtc_hctosys_try_locked(struct pm8xxx_rtc *rtc_dd,
++					 bool *retryable)
+ {
+ 	struct bullhead_rtc_persist_record record;
+-	struct rtc_time tm;
+ 	struct timespec64 candidate;
++	u32 raw_now;
+ 	int rc;
+ 
++	*retryable = false;
++
++	/* T4: pre-filter before touching the backend or the PMIC. */
+ 	rc = bullhead_rtc_hctosys_wait();
+-	if (rc == -EAGAIN)
+-		return rc;
+-	if (rc) {
+-		bullhead_rtc_persist_hctosys_cancel(rtc_dd->persist);
++	if (rc)
+ 		return rc;
++
++	/* T5: non-terminal only when the record is not available yet. */
++	rc = bullhead_rtc_persist_get(rtc_dd->persist, &record);
++	if (rc == -EAGAIN || rc == -EXDEV) {
++		/* Only unloaded/root-not-ready state keeps retry eligibility. */
++		*retryable = true;
++		return -EAGAIN;
+ 	}
++	if (rc)
++		return rc;
+ 
+-	/* Claim before the PMIC read: a queued SET has already revoked eligibility. */
++	/*
++	 * T7/T8: verify the PID 1 root, re-check the loaded record identity
++	 * under the state lock, and consume the one-shot eligibility there.
++	 * A queued SET still revokes eligibility before any PMIC read.
++	 */
+ 	rc = bullhead_rtc_persist_hctosys_claim(rtc_dd->persist, &record);
+-	if (rc) {
+-		bullhead_rtc_persist_hctosys_cancel(rtc_dd->persist);
++	if (rc == -EAGAIN) {
++		/* Claim reports this only if READY disappeared before snapshot. */
++		*retryable = true;
+ 		return rc;
+ 	}
+-	rc = pm8xxx_rtc_read_virtual_time(rtc_dd, &tm);
+-	if (rc) {
+-		bullhead_rtc_persist_hctosys_cancel(rtc_dd->persist);
++	if (rc)
+ 		return rc;
++
++	/*
++	 * T9: fresh whole-second sample, read in this PID 1 critical section.
++	 * A read error freezes the backend through the shared helper.
++	 */
++	rc = pm8xxx_rtc_read_raw(rtc_dd, &raw_now);
++	if (rc) {
++		/*
++		 * Claim already consumed the one-shot: a regmap -EAGAIN here
++		 * must not surface as user-retryable.
++		 */
++		return rc == -EAGAIN ? -EIO : rc;
+ 	}
+-	candidate.tv_sec = rtc_tm_to_time64(&tm);
+-	candidate.tv_nsec = 0;
+-	if (candidate.tv_sec < record.raw_anchor + record.offset ||
+-	    candidate.tv_sec > U32_MAX)
++
++	/*
++	 * T10 before T11: a rollback against the persisted anchor must stay
++	 * latched raw-invalid; only an anchored record survives that check.
++	 */
++	if ((s64)raw_now < record.raw_anchor) {
++		rc = bullhead_rtc_persist_mark_invalid(rtc_dd->persist);
++		if (rc)
++			return rc;
++		return -ENODATA;
++	}
++
++	/* T11: a zero hardware counter is not a usable restore source. */
++	if (raw_now == 0)
++		return -ENODATA;
++
++	/* T12: keep the candidate inside the same domain the RTC exposes. */
++	if (check_add_overflow((s64)raw_now, record.offset, &candidate.tv_sec) ||
++	    candidate.tv_sec < 0 || candidate.tv_sec > U32_MAX)
+ 		return -EUCLEAN;
++	candidate.tv_nsec = 0;
++
++	/* T13: mirror the timekeeper floor for a precise rejection reason. */
++	if (candidate.tv_sec < CONFIG_RTC_BULLHEAD_HCTOSYS_MIN_UTC)
++		return -ERANGE;
++
++	/*
++	 * T14: authoritative forward arbitration under the timekeeper lock.
++	 * Superseded, window, suspension, and the strict >2 s lead are all
++	 * re-checked there; RTC core SET cannot interleave on this lock.
++	 */
+ 	rc = bullhead_rtc_hctosys_set_if_forward(&candidate);
+-	if (rc)
+-		bullhead_rtc_persist_hctosys_cancel(rtc_dd->persist);
+ 	return rc;
+ }
+ 
+-static void pm8xxx_rtc_hctosys_work(struct work_struct *work)
++static void pm8xxx_rtc_persist_stop_action(void *data)
+ {
+-	struct pm8xxx_rtc *rtc_dd = container_of(to_delayed_work(work),
+-							 struct pm8xxx_rtc,
+-							 hctosys_work);
++	struct pm8xxx_rtc *rtc_dd = data;
++
++	WRITE_ONCE(rtc_dd->hctosys_stopping, true);
++	/*
++	 * v7 has no background writer: only the sysfs store runs try paths,
++	 * and it retries with mutex_trylock. A failed ops-lock try happens
++	 * before claim, so retry eligibility remains intact; this stop action
++	 * closes it. Stopping blocks new stores; kernfs waits for the
++	 * active store to finish by itself before the device is unregistered.
++	 */
++	bullhead_rtc_persist_hctosys_cancel(rtc_dd->persist);
++}
++
++/* Never wait on ops_lock; sysfs/VFS and RTC I/O can still block. */
++static ssize_t hctosys_try_store(struct device *dev, struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct rtc_device *rtc = to_rtc_device(dev);
++	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(rtc->dev.parent);
++	bool retryable;
+ 	int rc;
+ 
++	/* T0: only the global init task with CAP_SYS_TIME may trigger/close. */
++	if (!rtc_dd || !is_global_init(current) ||
++	    !ns_capable(&init_user_ns, CAP_SYS_TIME))
++		return -EPERM;
++
++	/* T1: accept exactly one trigger byte or one terminal-close byte. */
++	if (count != 1 || (buf[0] != '1' && buf[0] != '0'))
++		return -EINVAL;
+ 	if (READ_ONCE(rtc_dd->hctosys_stopping))
+-		return;
++		return -ENODEV;
++	if (buf[0] == '0') {
++		bullhead_rtc_persist_hctosys_cancel(rtc_dd->persist);
++		return count;
++	}
+ 
+-	/* RTC core SET/READ and this one-shot share the RTC ops lock. */
+-	rtc_lock(rtc_dd->rtc);
+-	rc = pm8xxx_rtc_hctosys_try_locked(rtc_dd);
+-	rtc_unlock(rtc_dd->rtc);
++	/* Never block on the RTC ops lock; sysfs teardown may wait for us. */
++	if (!mutex_trylock(&rtc->ops_lock))
++		return -EAGAIN;
+ 
+-	if (rc == -EAGAIN) {
+-		if (READ_ONCE(rtc_dd->hctosys_stopping))
+-			bullhead_rtc_persist_hctosys_cancel(rtc_dd->persist);
+-		else
+-			schedule_delayed_work(&rtc_dd->hctosys_work,
+-					      BULLHEAD_HCTOSYS_RETRY);
+-		return;
+-	}
+-	switch (rc) {
+-	case 0:
+-		dev_info(rtc_dd->dev, "hctosys: wall clock advanced from persisted RTC\n");
+-		break;
+-	case -ECANCELED:
+-		dev_info(rtc_dd->dev, "hctosys: skipped after explicit clock update\n");
+-		break;
+-	case -ETIMEDOUT:
+-		dev_info(rtc_dd->dev, "hctosys: skipped after boot restore window\n");
+-		break;
+-	case -ETIME:
+-		dev_info(rtc_dd->dev, "hctosys: skipped, RTC not more than 2s ahead\n");
+-		break;
+-	case -EAGAIN:
+-		dev_info(rtc_dd->dev, "hctosys: skipped before independent boot floor\n");
+-		break;
+-	default:
+-		dev_info(rtc_dd->dev, "hctosys: skipped, result %d\n", rc);
++	/* Recheck lifecycle while serialized with RTC unregister. */
++	if (READ_ONCE(rtc_dd->hctosys_stopping) || rtc_dd->rtc != rtc ||
++	    !rtc->ops) {
++		mutex_unlock(&rtc->ops_lock);
++		return -ENODEV;
+ 	}
+-}
+ 
+-static void pm8xxx_rtc_hctosys_ready(void *ctx)
+-{
+-	struct pm8xxx_rtc *rtc_dd = ctx;
++	rc = pm8xxx_rtc_hctosys_try_locked(rtc_dd, &retryable);
++	mutex_unlock(&rtc->ops_lock);
+ 
+-	if (READ_ONCE(rtc_dd->hctosys_stopping))
+-		return;
+-	schedule_delayed_work(&rtc_dd->hctosys_work, 0);
++	/*
++	 * Single EAGAIN choke point: only a claim-before retry is surfaced to
++	 * userspace; any post-claim EAGAIN is terminal and mapped to -EIO.
++	 */
++	if (rc == -EAGAIN && !retryable)
++		rc = -EIO;
++	if (retryable)
++		return -EAGAIN;
++	if (rc) {
++		/* Every authorized non-retry terminal result closes this boot. */
++		bullhead_rtc_persist_hctosys_cancel(rtc_dd->persist);
++		return rc;
++	}
++	dev_info(rtc_dd->dev, "hctosys: wall clock advanced from persisted RTC\n");
++	return count;
+ }
++static DEVICE_ATTR_WO(hctosys_try);
+ 
+-static void pm8xxx_rtc_persist_stop_action(void *data)
+-{
+-	struct pm8xxx_rtc *rtc_dd = data;
+-
+-	WRITE_ONCE(rtc_dd->hctosys_stopping, true);
+-	bullhead_rtc_persist_clear_ready_notify(rtc_dd->persist,
+-						pm8xxx_rtc_hctosys_ready,
+-						rtc_dd);
+-	cancel_delayed_work_sync(&rtc_dd->hctosys_work);
+-	bullhead_rtc_persist_hctosys_cancel(rtc_dd->persist);
+-}
++static struct attribute *pm8xxx_rtc_attrs[] = {
++	&dev_attr_hctosys_try.attr,
++	NULL,
++};
++static const struct attribute_group pm8xxx_rtc_attr_group = {
++	.attrs = pm8xxx_rtc_attrs,
++};
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
+@@ -784,7 +848,7 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
+ 	rtc_dd->dev = &pdev->dev;
+ #if IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
+ #ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
+-	INIT_DELAYED_WORK(&rtc_dd->hctosys_work, pm8xxx_rtc_hctosys_work);
++	/* v7: no background writer; the store consumes the one-shot. */
+ #endif
+ 	rtc_dd->persist = bullhead_rtc_persist_register(&pdev->dev);
+ 	if (IS_ERR(rtc_dd->persist))
+@@ -850,21 +914,31 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
+ 		return rc;
+ #endif
+ 
++#ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
++	/*
++	 * Add the store before registration: the node exists for the whole
++	 * lifetime of the device, and this ordering also keeps device removal
++	 * serialized against an in-flight store.
++	 */
++	rc = rtc_add_group(rtc_dd->rtc, &pm8xxx_rtc_attr_group);
++	if (rc)
++		return rc;
++#endif
++
+ 	rc = devm_rtc_register_device(rtc_dd->rtc);
+ 	if (rc)
+ 		return rc;
+ 
+ #ifdef CONFIG_RTC_DRV_PM8XXX_BULLHEAD_HCTOSYS
+-	/* Added after class registration: it drains before class teardown. */
++	/*
++	 * Added after class registration: it drains before class teardown.
++	 * With no background writer there is no work to flush, but the flag
++	 * must stop any further store before the device can disappear.
++	 */
+ 	rc = devm_add_action_or_reset(&pdev->dev,
+ 				      pm8xxx_rtc_persist_stop_action, rtc_dd);
+ 	if (rc)
+ 		return rc;
+-	rc = bullhead_rtc_persist_set_ready_notify(rtc_dd->persist,
+-						   pm8xxx_rtc_hctosys_ready,
+-						   rtc_dd);
+-	if (rc)
+-		return rc;
+ #endif
+ 
+ #if !IS_ENABLED(CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST)
+-- 
+2.47.3
+

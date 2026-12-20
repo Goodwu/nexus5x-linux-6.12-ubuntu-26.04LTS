@@ -16,3 +16,4 @@
 #include "bullhead-touch.dtsi"
 #include "bullhead-usb.dtsi"
 #include "bullhead-wifi.dtsi"
+#include "bullhead-bluetooth.dtsi"

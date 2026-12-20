@@ -1,0 +1,8 @@
+systemd
+systemd-sysv
+udev
+dbus
+openssh-server
+wpasupplicant
+iw
+iproute2

@@ -1,0 +1,530 @@
+From e58d07b0dbdca84aa4f0581f53aeb6f99773ced5 Mon Sep 17 00:00:00 2001
+From: bullhead-readonly <readonly@bullhead.local>
+Date: Sat, 19 Dec 2026 23:49:59 +0800
+Subject: [PATCH 2/4] power: supply: PMI8994 fuel gauge read-only psy adapter
+
+Adds drivers/power/supply/pmi8994_fg_psy.c as CONFIG_PMI8994_FG_PSY: a
+read-only PMI8994 (SID 2) fuel gauge adapter bound to the DT node with
+compatible qcom,pmi8994-fg-snapshot (reg 0x4000).
+
+Function: probe verifies the parent PMIC topology (SPMI USID 2, node
+pmic@2, PMI8994 compatible) and the parent regmap geometry, then
+registers a power_supply class device exposing CAPACITY from the SOC
+shadow register pair at 0x4009 (two bytes bulk-read; both bytes must
+match, three reads must agree within a rounding tolerance - div-round-up
+variant, the exact build that was device-verified). A root-only (0400)
+status_sample attribute aggregates charger status bits (CHGR_STS
+0x100e, CHGR_RT_STS 0x1010, USBIN_INPUT 0x130d, USBIN_RT_STS 0x1310,
+DCIN_RT_STS 0x1410) read through the SID2 parent regmap at absolute
+PMI8994 addresses; the STATUS psy property can be added at load time
+with the read-only enable_status_property module parameter (0444).
+
+Read-only boundary: no regmap or I2C/SPI writes anywhere, no MEMIF
+request (memif is never touched; capacity reads use plain SPMI
+registers only), no caching, no work items, no interrupts. Failed
+reads return the error unchanged.
+
+Device verification (RAM boot, no partition flash, p37 SHA unchanged
+8d73c4ef..., warn_count unchanged):
+  - research/bullhead-charge-port/trim-boot-20261219/MODULE-REGRESSION.md
+    boot 45e97315-ef6a-4e0c-a134-52ec8ab2a4d0, kernel
+    6.12.112-trim-g35da693311a4-dirty: pmi8994_fg_psy.ko SHA-256
+    ba1643495f537ae66441dcdaf08ff1fd2c0efd70991756d0ce570e153ff0e7b2,
+    insmod rc=0, capacity=100 stable over 10 reads/20 s, status_sample
+    reference_status=charging, chgr_rt bit7 (EOC) never set.
+  - research/bullhead-charge-port/battery-temp-iio-20261219/DEVICE-RESULT.md
+    boot 518e7f86-b444-4364-8b90-a9945f1741fc: same module SHA loaded
+    successfully alongside BCL and VADC modules.
+  - Earlier same-source runs: romod/FG-SMB-FIRSTBOOT-RESULT.md and
+    romod/SMB1358-FIRSTREAD-RESULT.md (fg snapshot SOC 55%/53% raw
+    shadow reads on the same 0x4009 path).
+
+Source provenance: byte-identical to the device-verified module source
+pmi8994_fg_psy.c (SHA-256 d28c7c83..., from
+fg_module-div-round-up-build; the .ko with SHA ba164349... was built
+from exactly this file). Logic unchanged; only the Kconfig/Makefile
+wiring is new.
+
+Build config: trim config out-config-trim-v7/.config (SHA-256
+67865df2...); external-module build command per
+trim-boot-20261219/trim-modules-20261219/logs: make -C <src>
+O=out-config-trim-v7 M=<abs> ARCH=arm64
+CROSS_COMPILE=aarch64-linux-gnu- W=1 modules; vermagic
+6.12.112-trim-g35da693311a4-dirty SMP preempt mod_unload aarch64.
+---
+ drivers/power/supply/Kconfig          |  13 +
+ drivers/power/supply/Makefile         |   1 +
+ drivers/power/supply/pmi8994_fg_psy.c | 430 ++++++++++++++++++++++++++
+ 3 files changed, 444 insertions(+)
+ create mode 100644 drivers/power/supply/pmi8994_fg_psy.c
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index bcfa63fb9..7fd159fb2 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1018,4 +1018,17 @@ config FUEL_GAUGE_MM8013
+ 	  the state of charge, temperature, cycle count, actual and design
+ 	  capacity, etc.
+ 
++
++config PMI8994_FG_PSY
++	tristate "Experimental PMI8994 fuel gauge read-only power supply class view"
++	depends on MFD_SPMI_PMIC && OF && REGMAP
++	default n
++	help
++	  Read-only PMI8994 (SID 2) fuel gauge adapter exposing the shadow
++	  SOC via a power_supply class device (CAPACITY plus a root-only
++	  status_sample view). Every attribute read is a direct SPMI register
++	  read on 0x4009; MEMIF is never requested and nothing is written to
++	  the device. Optional charger status reads use absolute PMI8994
++	  register addresses and never write.
++
+ endif # POWER_SUPPLY
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 8dcb41545..3cfcb6445 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -117,3 +117,4 @@ obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
+ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_pmi8998_charger.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
++obj-$(CONFIG_PMI8994_FG_PSY)		+= pmi8994_fg_psy.o
+diff --git a/drivers/power/supply/pmi8994_fg_psy.c b/drivers/power/supply/pmi8994_fg_psy.c
+new file mode 100644
+index 000000000..af5b4fe46
+--- /dev/null
++++ b/drivers/power/supply/pmi8994_fg_psy.c
+@@ -0,0 +1,430 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Read-only PMI8994 fuel-gauge adapter with an optional charger status view.
++ *
++ * This driver replaces pmi8994_fg_snapshot on the same DT node; do not load
++ * both drivers at once. By default it exposes CAPACITY and a root-only,
++ * on-demand status_sample file. STATUS can be added with the read-only
++ * enable_status_property module parameter. Charger status reads use the SID2
++ * parent regmap and the absolute PMI8994 register addresses below; they never
++ * add the FG SOC base. The driver never writes PMIC registers or requests MEMIF.
++ */
++
++#include <linux/errno.h>
++#include <linux/err.h>
++#include <linux/bitops.h>
++#include <linux/device.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_device.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <linux/sysfs.h>
++#include <linux/types.h>
++#include <linux/byteorder/generic.h>
++
++#define PMI8994_FG_COMPATIBLE "qcom,pmi8994-fg-snapshot"
++#define PMI8994_FG_SOC_BASE   0x4000U
++#define PMI8994_FG_SOC_OFFSET 0x009U
++#define PMI8994_FG_SOC_READS  3
++#define PMI8994_STATUS_CHGR_STS       0x100eU
++#define PMI8994_STATUS_CHGR_RT_STS    0x1010U
++#define PMI8994_STATUS_USBIN_INPUT    0x130dU
++#define PMI8994_STATUS_USBIN_RT_STS   0x1310U
++#define PMI8994_STATUS_DCIN_RT_STS    0x1410U
++
++#define PMI8994_USBIN_SRC_DET          BIT(2)
++#define PMI8994_USBIN_OV               BIT(1)
++#define PMI8994_USBIN_INPUT_MASK       (BIT(5) | BIT(4) | BIT(3))
++#define PMI8994_DCIN_UV                BIT(0)
++#define PMI8994_DCIN_OV                BIT(1)
++#define PMI8994_BAT_TCC_REACHED        BIT(7)
++#define PMI8994_CHG_INHIBIT            BIT(1)
++#define PMI8994_CHG_HOLD_OFF           BIT(3)
++#define PMI8994_CHG_TYPE_MASK          (BIT(2) | BIT(1))
++
++#define PMI8994_PARENT_BUS_ID          "0-02"
++#define PMI8994_PARENT_NODE_NAME       "pmic@2"
++#define PMI8994_PARENT_COMPATIBLE      "qcom,pmi8994"
++
++static bool enable_status_property;
++module_param(enable_status_property, bool, 0444);
++MODULE_PARM_DESC(enable_status_property,
++		 "Expose STATUS in addition to CAPACITY (default: false)");
++
++struct pmi8994_fg_psy {
++	struct device *dev;
++	struct regmap *regmap;
++	u32 base;
++	struct power_supply_desc desc;
++};
++
++static enum power_supply_property pmi8994_fg_capacity_properties[] = {
++	POWER_SUPPLY_PROP_CAPACITY,
++};
++
++static enum power_supply_property pmi8994_fg_status_properties[] = {
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_STATUS,
++};
++
++struct pmi8994_status_sample {
++	u8 usbin_rt_sts;
++	u8 usbin_input_sts;
++	u8 dcin_rt_sts;
++	u8 chgr_rt_sts;
++	u8 chgr_sts;
++	bool usbin_input_read;
++	bool dcin_rt_sts_read;
++	bool chgr_rt_sts_read;
++	bool chgr_sts_read;
++	bool usb_present;
++	bool dc_present;
++	int reference_status;
++	int exposed_status;
++};
++
++static int pmi8994_read_status_reg(struct pmi8994_fg_psy *fg,
++				   unsigned int addr, u8 *value,
++				   unsigned int *failed_addr)
++{
++	unsigned int raw;
++	int ret;
++
++	*failed_addr = addr;
++	ret = regmap_read(fg->regmap, addr, &raw);
++	if (ret)
++		return ret;
++	*value = (u8)raw;
++	return 0;
++}
++
++static int pmi8994_sample_status(struct pmi8994_fg_psy *fg,
++				 struct pmi8994_status_sample *sample,
++				 unsigned int *failed_addr)
++{
++	int ret;
++
++	memset(sample, 0, sizeof(*sample));
++	ret = pmi8994_read_status_reg(fg, PMI8994_STATUS_USBIN_RT_STS,
++				      &sample->usbin_rt_sts, failed_addr);
++	if (ret)
++		goto failed;
++
++	if ((sample->usbin_rt_sts & PMI8994_USBIN_SRC_DET) &&
++	    !(sample->usbin_rt_sts & PMI8994_USBIN_OV)) {
++		ret = pmi8994_read_status_reg(fg, PMI8994_STATUS_USBIN_INPUT,
++					      &sample->usbin_input_sts, failed_addr);
++		if (ret)
++			goto failed;
++		sample->usbin_input_read = true;
++		sample->usb_present = !!(sample->usbin_input_sts &
++					 PMI8994_USBIN_INPUT_MASK);
++	}
++
++	/* Match the pinned reference's priority: DC is consulted only if USB is absent. */
++	if (!sample->usb_present) {
++		ret = pmi8994_read_status_reg(fg, PMI8994_STATUS_DCIN_RT_STS,
++					      &sample->dcin_rt_sts, failed_addr);
++		if (ret)
++			goto failed;
++		sample->dcin_rt_sts_read = true;
++		sample->dc_present = !(sample->dcin_rt_sts &
++				       (PMI8994_DCIN_UV | PMI8994_DCIN_OV));
++	}
++
++	if (!sample->usb_present && !sample->dc_present) {
++		sample->reference_status = POWER_SUPPLY_STATUS_DISCHARGING;
++		sample->exposed_status = POWER_SUPPLY_STATUS_DISCHARGING;
++		return 0;
++	}
++
++	ret = pmi8994_read_status_reg(fg, PMI8994_STATUS_CHGR_RT_STS,
++				      &sample->chgr_rt_sts, failed_addr);
++	if (ret)
++		goto failed;
++	sample->chgr_rt_sts_read = true;
++
++	if (sample->chgr_rt_sts & PMI8994_BAT_TCC_REACHED) {
++		sample->reference_status = POWER_SUPPLY_STATUS_FULL;
++		sample->exposed_status = sample->usb_present ?
++			POWER_SUPPLY_STATUS_FULL : POWER_SUPPLY_STATUS_UNKNOWN;
++		return 0;
++	}
++	if (sample->chgr_rt_sts & PMI8994_CHG_INHIBIT) {
++		/* Reference maps inhibit to FULL; this candidate stays conservative. */
++		sample->reference_status = POWER_SUPPLY_STATUS_FULL;
++		sample->exposed_status = POWER_SUPPLY_STATUS_UNKNOWN;
++		return 0;
++	}
++
++	ret = pmi8994_read_status_reg(fg, PMI8994_STATUS_CHGR_STS,
++				      &sample->chgr_sts, failed_addr);
++	if (ret)
++		goto failed;
++	sample->chgr_sts_read = true;
++	if (sample->chgr_sts & PMI8994_CHG_HOLD_OFF) {
++		sample->reference_status = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		sample->exposed_status = sample->usb_present ?
++			POWER_SUPPLY_STATUS_NOT_CHARGING :
++			POWER_SUPPLY_STATUS_UNKNOWN;
++	} else if (sample->chgr_sts & PMI8994_CHG_TYPE_MASK) {
++		sample->reference_status = POWER_SUPPLY_STATUS_CHARGING;
++		sample->exposed_status = sample->usb_present ?
++			POWER_SUPPLY_STATUS_CHARGING : POWER_SUPPLY_STATUS_UNKNOWN;
++	} else {
++		/* The reference says DISCHARGING; expose NOT_CHARGING conservatively. */
++		sample->reference_status = POWER_SUPPLY_STATUS_DISCHARGING;
++		sample->exposed_status = sample->usb_present ?
++			POWER_SUPPLY_STATUS_NOT_CHARGING :
++			POWER_SUPPLY_STATUS_UNKNOWN;
++	}
++	return 0;
++
++failed:
++	return ret;
++}
++
++static const char *pmi8994_status_name(int status)
++{
++	switch (status) {
++	case POWER_SUPPLY_STATUS_DISCHARGING:
++		return "discharging";
++	case POWER_SUPPLY_STATUS_NOT_CHARGING:
++		return "not-charging";
++	case POWER_SUPPLY_STATUS_CHARGING:
++		return "charging";
++	case POWER_SUPPLY_STATUS_FULL:
++		return "full";
++	default:
++		return "unknown";
++	}
++}
++
++static int pmi8994_fg_get_capacity(struct pmi8994_fg_psy *fg, int *capacity)
++{
++	u8 shadow[2];
++	int attempt, ret;
++
++	for (attempt = 0; attempt < PMI8994_FG_SOC_READS; attempt++) {
++		ret = regmap_bulk_read(fg->regmap,
++				       fg->base + PMI8994_FG_SOC_OFFSET,
++				       shadow, ARRAY_SIZE(shadow));
++		if (ret) {
++			dev_warn_ratelimited(fg->dev, "SOC read %#x failed: %d\n",
++					     fg->base + PMI8994_FG_SOC_OFFSET, ret);
++			return -ENODATA;
++		}
++
++		if (shadow[0] == shadow[1]) {
++			/* Estimated MSOC only, without profile or full/empty overrides. */
++			*capacity = DIV_ROUND_UP((u32)shadow[0] * 100U, 255U);
++			return 0;
++		}
++	}
++
++	dev_warn_ratelimited(fg->dev, "SOC shadow mismatch after %d reads\n",
++			     PMI8994_FG_SOC_READS);
++	return -ENODATA;
++}
++
++static int pmi8994_fg_get_property(struct power_supply *psy,
++				   enum power_supply_property property,
++				   union power_supply_propval *value)
++{
++	struct pmi8994_fg_psy *fg = power_supply_get_drvdata(psy);
++	struct pmi8994_status_sample sample;
++	unsigned int failed_addr = 0;
++	int ret;
++
++	switch (property) {
++	case POWER_SUPPLY_PROP_CAPACITY:
++		return pmi8994_fg_get_capacity(fg, &value->intval);
++	case POWER_SUPPLY_PROP_STATUS:
++		ret = pmi8994_sample_status(fg, &sample, &failed_addr);
++		if (ret) {
++			dev_warn_ratelimited(fg->dev,
++					     "status read %#x failed: %d\n",
++					     failed_addr, ret);
++			return -ENODATA;
++		}
++		value->intval = sample.exposed_status;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int pmi8994_fg_check_parent(struct device *dev)
++{
++	struct device *parent = dev->parent;
++
++	if (!parent || strcmp(dev_name(parent), PMI8994_PARENT_BUS_ID))
++		return -ENODEV;
++	if (!parent->of_node ||
++	    strcmp(kbasename(of_node_full_name(parent->of_node)),
++		   PMI8994_PARENT_NODE_NAME))
++		return -ENODEV;
++	if (of_property_match_string(parent->of_node, "compatible",
++				     PMI8994_PARENT_COMPATIBLE) < 0)
++		return -ENODEV;
++	return 0;
++}
++
++static int pmi8994_fg_check_regmap(struct device *dev, struct regmap *map)
++{
++	if (!map || regmap_get_device(map) != dev->parent ||
++	    regmap_get_val_bytes(map) != 1 || regmap_get_reg_stride(map) != 1)
++		return -ENODEV;
++	return 0;
++}
++
++static ssize_t status_sample_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct pmi8994_fg_psy *fg = dev_get_drvdata(dev);
++	struct pmi8994_status_sample sample;
++	char usb_input[8] = "skipped";
++	char dc_rt[8] = "skipped";
++	char chgr_rt[8] = "skipped";
++	char chgr_sts[8] = "skipped";
++	const char *source;
++	unsigned int failed_addr = 0;
++	int ret;
++
++	if (!fg)
++		return -ENODEV;
++	ret = pmi8994_sample_status(fg, &sample, &failed_addr);
++	if (ret)
++		return ret;
++
++	if (sample.usbin_input_read)
++		snprintf(usb_input, sizeof(usb_input), "0x%02x",
++			 sample.usbin_input_sts);
++	if (sample.dcin_rt_sts_read)
++		snprintf(dc_rt, sizeof(dc_rt), "0x%02x", sample.dcin_rt_sts);
++	if (sample.chgr_rt_sts_read)
++		snprintf(chgr_rt, sizeof(chgr_rt), "0x%02x", sample.chgr_rt_sts);
++	if (sample.chgr_sts_read)
++		snprintf(chgr_sts, sizeof(chgr_sts), "0x%02x", sample.chgr_sts);
++
++	if (sample.usb_present)
++		source = "usb";
++	else if (sample.dc_present)
++		source = "dc-unverified";
++	else
++		source = "none";
++
++	return sysfs_emit(buf,
++		"usbin_rt=0x%02x usbin_input=%s dcin_rt=%s chgr_rt=%s "
++		"chgr_sts=%s source=%s reference_status=%s status=%s\n",
++		sample.usbin_rt_sts, usb_input, dc_rt, chgr_rt, chgr_sts,
++		source, pmi8994_status_name(sample.reference_status),
++		pmi8994_status_name(sample.exposed_status));
++}
++
++static struct device_attribute dev_attr_status_sample =
++	__ATTR(status_sample, 0400, status_sample_show, NULL);
++
++static struct attribute *pmi8994_fg_attrs[] = {
++	&dev_attr_status_sample.attr,
++	NULL,
++};
++
++static const struct attribute_group pmi8994_fg_attr_group = {
++	.attrs = pmi8994_fg_attrs,
++};
++
++static int pmi8994_fg_psy_probe(struct platform_device *pdev)
++{
++	struct pmi8994_fg_psy *fg;
++	struct power_supply_config psy_cfg = {};
++	struct power_supply *psy;
++	const __be32 *reg;
++	u32 base;
++	int ret;
++
++	if (!of_device_is_compatible(pdev->dev.of_node, PMI8994_FG_COMPATIBLE))
++		return -ENODEV;
++	ret = pmi8994_fg_check_parent(&pdev->dev);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "unexpected FG parent topology\n");
++
++	reg = of_get_address(pdev->dev.of_node, 0, NULL, NULL);
++	if (!reg)
++		return dev_err_probe(&pdev->dev, -EINVAL,
++				     "missing FG SOC base address\n");
++
++	base = be32_to_cpup(reg);
++	if (base != PMI8994_FG_SOC_BASE)
++		return dev_err_probe(&pdev->dev, -ERANGE,
++				     "unexpected FG SOC base 0x%x\n", base);
++
++	fg = devm_kzalloc(&pdev->dev, sizeof(*fg), GFP_KERNEL);
++	if (!fg)
++		return -ENOMEM;
++
++	fg->regmap = dev_get_regmap(pdev->dev.parent, NULL);
++	ret = pmi8994_fg_check_regmap(&pdev->dev, fg->regmap);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "parent PMIC regmap unavailable or mismatched\n");
++
++	fg->dev = &pdev->dev;
++	fg->base = base;
++	fg->desc.name = "pmi8994-fg";
++	fg->desc.type = POWER_SUPPLY_TYPE_BATTERY;
++	if (enable_status_property) {
++		fg->desc.properties = pmi8994_fg_status_properties;
++		fg->desc.num_properties = ARRAY_SIZE(pmi8994_fg_status_properties);
++	} else {
++		fg->desc.properties = pmi8994_fg_capacity_properties;
++		fg->desc.num_properties = ARRAY_SIZE(pmi8994_fg_capacity_properties);
++	}
++	fg->desc.get_property = pmi8994_fg_get_property;
++	psy_cfg.drv_data = fg;
++	psy_cfg.of_node = pdev->dev.of_node;
++
++	platform_set_drvdata(pdev, fg);
++	psy = devm_power_supply_register(&pdev->dev, &fg->desc, &psy_cfg);
++	if (IS_ERR(psy)) {
++		ret = PTR_ERR(psy);
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to register FG power supply\n");
++	}
++
++	ret = sysfs_create_group(&pdev->dev.kobj, &pmi8994_fg_attr_group);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to create status_sample\n");
++
++	return 0;
++}
++
++static void pmi8994_fg_psy_remove(struct platform_device *pdev)
++{
++	sysfs_remove_group(&pdev->dev.kobj, &pmi8994_fg_attr_group);
++}
++
++static const struct of_device_id pmi8994_fg_psy_of_match[] = {
++	{ .compatible = PMI8994_FG_COMPATIBLE },
++	{}
++};
++MODULE_DEVICE_TABLE(of, pmi8994_fg_psy_of_match);
++
++static struct platform_driver pmi8994_fg_psy_driver = {
++	.probe = pmi8994_fg_psy_probe,
++	.driver = {
++		.name = "pmi8994-fg-psy",
++		.of_match_table = pmi8994_fg_psy_of_match,
++	},
++	.remove = pmi8994_fg_psy_remove,
++};
++module_platform_driver(pmi8994_fg_psy_driver);
++
++MODULE_DESCRIPTION("Read-only PMI8994 fuel-gauge power supply and status sample");
++MODULE_LICENSE("GPL");
+-- 
+2.56.1
+

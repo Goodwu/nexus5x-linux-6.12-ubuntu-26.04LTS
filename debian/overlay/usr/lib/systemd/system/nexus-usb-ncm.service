@@ -1,0 +1,12 @@
+[Unit]
+Description=Nexus 5X USB NCM debug gadget
+After=systemd-udevd.service sys-kernel-config.mount
+Wants=systemd-udevd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/nexus-usb-ncm-gadget
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
