@@ -67,5 +67,12 @@ module compilation, module installation and the requested nft/ASIX/charging
 module closure. It does not prove that the combined image boots, that the
 combined DTS behaves on Bullhead, or that Bluetooth, Wi-Fi, USB NIC, nftables
 and charging work together. The individual device observations cited by the
-repository docs came from earlier kernel combinations. No phone operation was
-performed for this baseline build.
+repository docs came from earlier kernel combinations.
+
+The original offline run stopped at kernel/Image/modules; it did not execute
+`build-initramfs.sh` or `build-bootimg.sh`. A later field attempt therefore
+used a historical `research/` ramdisk and exposed a source-mixing error during
+handoff. Commits `5d186e3` and `30696b8` add the single-source
+`build-baseline.sh` pipeline and provenance checks. Future boot artifacts must
+come from that pipeline; the original Image.gz/module result above is compile
+material, not a validated combined boot image.
