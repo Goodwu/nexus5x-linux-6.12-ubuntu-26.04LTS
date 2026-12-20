@@ -72,10 +72,11 @@ will not load.
 - `nftables.service` failed with "Protocol not supported" on kernels that
   had `NF_TABLES` off. The configuration now provides the modules, but no
   ruleset has been loaded or tested.
-- The DTB that `make dtbs` produces here is not the DTB any device test used:
-  the tested ones were synthesized with `fdtoverlay` and an FDT-level deletion
-  of the QUP6 `dmas` property (see `docs/charging.md`). Expect a node-level
-  difference.
+- The corrected charging DT patch removes both QUP6 `dmas` and `dma-names` in
+  the Bullhead overlay. Earlier device tests used synthesized DTBs; the
+  current public-fork DTB still requires a fresh build and normal-system bind
+  check before it can be treated as the same runtime combination (see
+  `docs/charging.md`).
 
 ## Deterministic build inputs
 

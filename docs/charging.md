@@ -4,7 +4,7 @@ Status: Compiled and partially tested on device (three RAM boots with
 read-only sampling). There is **no charging-control write path** anywhere
 in this work.
 
-## The five read-only drivers and their DT nodes
+## The four read-only drivers and one DT patch
 
 The five-patch read-only series (patch series dated 2026-12-20; all five
 `git am` cleanly on the frozen baseline `35da69331` with rc=0) is mirrored in
@@ -18,7 +18,7 @@ with the corrected DT patch SHA
 | 0002 | PMI8994 FG (fuel gauge) read-only power_supply adapter | `.ko` rc=0, trim vermagic |
 | 0003 | PMI8994 BCL `fg_user_adc` read-only sampling | `.ko` rc=0, trim vermagic |
 | 0004 | SMB1358 read-only status checkpoint driver | `.ko` rc=0, trim vermagic |
-| 0005 | DT nodes: BCL and VADC (batt_therm + reference channels) under `pmic@2`, SMB1358 `smb1358-status@1c` + QUP6 FIFO handling, FG `fg@4000` | rev-10/rev-101 DTC rc=0 |
+| 0005 | DT patch: BCL and VADC (batt_therm + reference channels) under `pmic@2`, SMB1358 `smb1358-status@1c` + QUP6 FIFO handling, FG `fg@4000` | rev-10/rev-101 DTC rc=0 |
 
 Node placement: the three PMI nodes are direct children of `pmic@2` in
 `pmi8994.dtsi`; SMB1358 and the QUP6 extension live in the Bullhead board
@@ -83,9 +83,9 @@ the SMB1358 client was `0-001c`. The evidence package did not record a complete
 serial/board identity for each boot, so it does not independently prove an
 `rev-101` physical board or the current `-base` kernel. It also records VADC
 probe `-ETIMEDOUT` on both revisions, and the charge-register helper loaded
-without a proven probe or register read. See
-[`research/bullhead-charge-port/device-validation-20261220/DEVICE-RESULT.md`](../../research/bullhead-charge-port/device-validation-20261220/DEVICE-RESULT.md)
-for the full boundary.
+without a proven probe or register read. The full device boundary is retained
+in the accompanying research evidence; this public fork does not include the
+per-device log bundle.
 
 The public-fork `-base` image still needs a fresh build and normal-system bind
 check before this corrected DT series can be called accepted for the baseline.

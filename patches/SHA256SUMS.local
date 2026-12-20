@@ -6,7 +6,7 @@ e13cca01edf75f19a748d9b1374d6cdabbd7854f80cf310c8e45e53955fe8a3b  0028-rtc-pm8xx
 bc6e41ae19faaf5ebc79d05b3ead62473a973565f31ec581981a3595ebd8a4cc  0031-power-supply-PMI8994-fuel-gauge-read-only-psy-adapte.patch
 c031ad4e2ae96c5e77fdca7f14dff0e9393eda06091d90fc4963fef2f6a7f610  0032-power-supply-PMI8994-BCL-fg_user_adc-read-only-batte.patch
 e14f6b0b557d003be821b1122e0389bfeb7993ac60747ddf52a50a0436e97a9e  0033-power-supply-SMB1358-read-only-status-checkpoint-dri.patch
-4c918c85367799fbdc1a68ed44fb9b78ed5421442666cefa17139f64828a39fa  0034-arm64-dts-qcom-bullhead-add-charge-port-DT-nodes.patch
+dc7efeaac603a812560a3613d5b6ffe00ac00aefa4b33e5934d7ba5bb6019d9e  0034-arm64-dts-qcom-bullhead-add-charge-port-DT-nodes.patch
 4d0cffc4945b3a061be266d3a9ebfb4596dd3882bcc4bebb3c500684ded34c86  0035-bullhead-dwc3-qscratch-bit12-bit13.patch
 f5681706872782316b41f7441b1d267ddc52a69b6995c96e972e730a921cc0f1  0036-bullhead-dwc3-tcsr-mux.patch
 f04da902bedf585b64f753be4f5600e1f22ac904e2465ce6beb8eb35e3eb4aca  0037-bullhead-dwc3-tcsr-mux-observe.patch

@@ -74,15 +74,15 @@ Content: four read-only drivers plus their DT nodes —
   bound to the explicitly instantiated I2C client at QUP6 address 0x1c.
 - 0034 DT nodes for the above: BCL/VADC/SMB1358/FG children under
   `pmi8994.dtsi`, the SMB1358 + QUP6 extension in
-  `msm8992-lg-bullhead.dtsi`, and removal of QUP6 `dmas`/`dma-names` in
-  `msm8994.dtsi` so that bus uses the i2c-qup FIFO (PIO) fallback, like
-  the existing BLSP2 QUP5 bus used by FUSB301.
+  `msm8992-lg-bullhead.dtsi`, and removal of QUP6 `dmas`/`dma-names` in the
+  Bullhead `&blsp1_i2c6` overlay so that bus uses the i2c-qup FIFO (PIO)
+  fallback, like the existing BLSP2 QUP5 bus used by FUSB301.
 
-Status: each driver and each DT change was verified on the device through
-single-shot `fastboot boot` RAM images during the December 2026 charging
-research (boot IDs recorded per change; readouts returned plausible values
-such as `capacity=92` and `soc_raw=0x88`, with `-Werror` clean
-out-of-tree builds of the drivers). Known boundaries: BCL raw bytes are
+Status: the corrected DT series passed clean `git am`, rev-10/rev-101 DTC and
+static compatible/QUP6 checks. A separate old `-learn` RAM-image evidence
+package observed BCL, FG and SMB1358 bind/read results, but did not record
+complete per-boot board identity and did not run the current public-fork
+`-base` kernel. Known boundaries: BCL raw bytes are
 not calibrated (no verified current direction/zero point, so they are not
 a `current_now` source); the VADC battery-temperature conversion was not
 cross-checked against an independent temperature source; VADC reads

@@ -12,7 +12,7 @@ evidence levels — a compile success is never a device result.
 | [rpm-scaling-before-handover.md](rpm-scaling-before-handover.md) | One-line msm8992 RPM clock patch; 30/30 directed RAM-reboot acceptance (not per-ACK proof, not a controlled trial); PCIe tracked separately; affects all msm8992 boards. |
 | [bluetooth.md](bluetooth.md) | QCA6174 BT over UART: DTS/config, field validation, and Debian userspace integration for modules, BlueZ, firmware, and per-device address provisioning. |
 | [wifi-board-data.md](wifi-board-data.md) | Wi‑Fi board-data findings (factory `bdwlan30.bin` required on this device) and the never-run-on-device `wlan-board-guard.sh` reference script. |
-| [charging.md](charging.md) | Five read-only charging/FG/BCL/VADC/SMB1358 drivers, DT nodes, three measured boots, DTB synthesis via fdtoverlay + FDT NOP; uncalibrated boundaries spelled out. |
+| [charging.md](charging.md) | Four read-only charging drivers plus one DT patch, three measured boots, corrected BCL/SMB1358 binding, DTB synthesis details, and uncalibrated boundaries. |
 | [rtc.md](rtc.md) | RTC v7 four-patch series: PID-1-triggered wall-clock restore, flashed to p37 and acceptance-tested on device. |
 
 ## Reference material
