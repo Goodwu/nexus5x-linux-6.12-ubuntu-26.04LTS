@@ -30,6 +30,21 @@ release or vermagic does not prove module ABI compatibility between
 different builds: the kernel image, DTB, and the complete module tree must
 come from one build, and modules from the old system must not be mixed in.
 
+When installing a module tree into a usr-merged Debian root, do not archive a
+top-level `lib/` directory into `/`. GNU tar can replace an existing
+`/lib -> usr/lib` directory symlink with a real directory. Archive the contents
+of the exact release directory instead, create the target under
+`/usr/lib/modules/<release>`, and then run `depmod` for that release:
+
+```sh
+tar -C "$MODROOT/lib/modules/$KVER" -cf - . \
+  | ssh phone 'sudo tar --no-same-owner -xf - -C /usr/lib/modules/'"$KVER"
+```
+
+Before extraction, verify the root's `/lib` symlink and that the release target
+does not already exist. This avoids depending on non-portable tar options such
+as `--keep-directory-symlink`.
+
 ## Wi‑Fi firmware: divert before install (verified scenario)
 
 Historical field checks showed that Debian `firmware-atheros 20250410-2`
