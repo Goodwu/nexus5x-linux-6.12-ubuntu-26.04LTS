@@ -1,0 +1,691 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bullhead-linux <bullhead-linux@localhost>
+Date: Thu, 1 Jan 1970 00:00:00 +0000
+Subject: [PATCH] power: add read-only PMI8994 battery status provider
+
+Add the read-only battery power_supply used by the Bullhead charging LED
+device-tree nodes.
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1007,5 +1007,13 @@
+	  Say Y here to enable the Qualcomm PMIC Charger driver. This
+	  adds support for the SMB2 switch mode battery charger found
+	  in PMI8998 and related PMICs.
+
++config CHARGER_PMI8994_STATUS
++	tristate "Experimental PMI8994 read-only charger status"
++	depends on MFD_SPMI_PMIC && OF && POWER_SUPPLY && REGMAP
++	default n
++	help
++	  Build an experimental, read-only PMI8994 charger status driver.
++	  The driver does not configure charging, USB role, or boost.
++
+ config FUEL_GAUGE_MM8013
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -115,5 +115,6 @@
+ obj-$(CONFIG_BATTERY_SURFACE)	+= surface_battery.o
+ obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
+ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_pmi8998_charger.o
++obj-$(CONFIG_CHARGER_PMI8994_STATUS) += pmi8994_charger_status.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+diff --git a/drivers/power/supply/pmi8994_charger_status.c b/drivers/power/supply/pmi8994_charger_status.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/power/supply/pmi8994_charger_status.c
+@@ -0,0 +1,438 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Read-only PMI8994 charger status candidate for Bullhead.
++ *
++ * Only the explicitly audited status registers below are read. There are no
++ * regmap writes, IRQ requests, charger controls, boost ownership changes, or
++ * fuel-gauge/SOC claims. USBIN SRC_DET is only the PMIC's coarse input status;
++ * it does not prove supply direction, usable current, or safe USB host power.
++ */
++
++#include <linux/devm-helpers.h>
++#include <linux/errno.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++#include "pmi8994_status_logic.h"
++
++#define PMI8994_STATUS_POLL_MS 5000
++
++struct pmi8994_status {
++	struct device *dev;
++	struct regmap *regmap;
++	struct power_supply *battery;
++	struct power_supply *usb;
++	struct delayed_work poll_work;
++	struct pmi8994_change_cache battery_cache;
++	struct pmi8994_change_cache usb_cache;
++};
++
++static int pmi8994_read_status(struct pmi8994_status *status,
++			       unsigned int address, u8 *value)
++{
++	unsigned int raw;
++	int ret;
++
++	if (!pmi8994_status_read_allowed(address))
++		return -EINVAL;
++	ret = regmap_read(status->regmap, address, &raw);
++	if (ret) {
++		dev_warn_ratelimited(status->dev,
++				     "status read %#x failed: %d\n", address, ret);
++		return pmi8994_status_from_errno(ret, ENODATA);
++	}
++	*value = raw;
++	return 0;
++}
++
++static int pmi8994_get_usb_online(struct pmi8994_status *status, bool *online)
++{
++	u8 rt_sts;
++	int ret = pmi8994_read_status(status, PMI8994_REG_USBIN_RT_STS, &rt_sts);
++
++	if (ret)
++		return ret;
++	*online = pmi8994_input_is_online(rt_sts);
++	return 0;
++}
++
++static int pmi8994_get_battery_present(struct pmi8994_status *status,
++					       bool *present)
++{
++	u8 pres_sts, rt_sts;
++	int ret;
++
++	ret = pmi8994_read_status(status, PMI8994_REG_BAT_PRES_STATUS,
++				  &pres_sts);
++	if (ret)
++		return ret;
++	ret = pmi8994_read_status(status, PMI8994_REG_BAT_IF_RT_STS, &rt_sts);
++	if (ret)
++		return ret;
++	*present = pmi8994_battery_is_present(pres_sts, rt_sts);
++	return 0;
++}
++
++static int pmi8994_get_battery_status(struct pmi8994_status *status,
++				      int *result)
++{
++	bool online, present;
++	u8 chgr_rt_sts, chgr_sts = 0;
++	int ret;
++
++	ret = pmi8994_get_usb_online(status, &online);
++	if (ret)
++		return ret;
++	ret = pmi8994_get_battery_present(status, &present);
++	if (ret)
++		return ret;
++	ret = pmi8994_read_status(status, PMI8994_REG_CHGR_RT_STS,
++				  &chgr_rt_sts);
++	if (ret)
++		return ret;
++	if (pmi8994_status_needs_phase(online, present, chgr_rt_sts)) {
++		ret = pmi8994_read_status(status, PMI8994_REG_CHGR_STS,
++					  &chgr_sts);
++		if (ret)
++			return ret;
++	}
++
++	switch (pmi8994_decide_status(online, present, chgr_rt_sts,
++				      chgr_sts)) {
++	case PMI8994_STATUS_DISCHARGING:
++		*result = POWER_SUPPLY_STATUS_DISCHARGING;
++		break;
++	case PMI8994_STATUS_NOT_CHARGING:
++		*result = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		break;
++	case PMI8994_STATUS_CHARGING:
++		*result = POWER_SUPPLY_STATUS_CHARGING;
++		break;
++	case PMI8994_STATUS_FULL:
++		*result = POWER_SUPPLY_STATUS_FULL;
++		break;
++	case PMI8994_STATUS_UNKNOWN:
++	default:
++		*result = POWER_SUPPLY_STATUS_UNKNOWN;
++		break;
++	}
++	return 0;
++}
++
++static int pmi8994_get_charge_type(struct pmi8994_status *status,
++				   int *result)
++{
++	bool online, present;
++	u8 chgr_rt_sts, chgr_sts;
++	int ret;
++
++	ret = pmi8994_get_usb_online(status, &online);
++	if (ret)
++		return ret;
++	if (!online) {
++		*result = POWER_SUPPLY_CHARGE_TYPE_NONE;
++		return 0;
++	}
++	ret = pmi8994_get_battery_present(status, &present);
++	if (ret)
++		return ret;
++	if (!present) {
++		*result = POWER_SUPPLY_CHARGE_TYPE_NONE;
++		return 0;
++	}
++	ret = pmi8994_read_status(status, PMI8994_REG_CHGR_RT_STS,
++				  &chgr_rt_sts);
++	if (ret)
++		return ret;
++	if (!pmi8994_status_needs_phase(online, present, chgr_rt_sts)) {
++		*result = POWER_SUPPLY_CHARGE_TYPE_NONE;
++		return 0;
++	}
++	ret = pmi8994_read_status(status, PMI8994_REG_CHGR_STS, &chgr_sts);
++	if (ret)
++		return ret;
++	switch (pmi8994_decode_charge_type(chgr_sts)) {
++	case PMI8994_TYPE_TRICKLE:
++		*result = POWER_SUPPLY_CHARGE_TYPE_TRICKLE;
++		break;
++	case PMI8994_TYPE_FAST:
++		*result = POWER_SUPPLY_CHARGE_TYPE_FAST;
++		break;
++	case PMI8994_TYPE_UNKNOWN:
++		/* No verified equivalent charge-type enum for PMI taper. */
++		*result = POWER_SUPPLY_CHARGE_TYPE_UNKNOWN;
++		break;
++	default:
++		*result = POWER_SUPPLY_CHARGE_TYPE_NONE;
++		break;
++	}
++	return 0;
++}
++
++/* HEALTH here means only that no mapped JEITA temperature bit is active. */
++static int pmi8994_get_jeita_health(struct pmi8994_status *status,
++				    int *result)
++{
++	u8 pres_sts, rt_sts;
++	int ret;
++
++	ret = pmi8994_read_status(status, PMI8994_REG_BAT_PRES_STATUS,
++				  &pres_sts);
++	if (ret)
++		return ret;
++	ret = pmi8994_read_status(status, PMI8994_REG_BAT_IF_RT_STS, &rt_sts);
++	if (ret)
++		return ret;
++
++	switch (pmi8994_decode_jeita_health(pres_sts, rt_sts)) {
++	case PMI8994_HEALTH_OVERHEAT:
++		*result = POWER_SUPPLY_HEALTH_OVERHEAT;
++		break;
++	case PMI8994_HEALTH_OVERVOLTAGE:
++		*result = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
++		break;
++	case PMI8994_HEALTH_COLD:
++		*result = POWER_SUPPLY_HEALTH_COLD;
++		break;
++	case PMI8994_HEALTH_WARM:
++		*result = POWER_SUPPLY_HEALTH_WARM;
++		break;
++	case PMI8994_HEALTH_COOL:
++		*result = POWER_SUPPLY_HEALTH_COOL;
++		break;
++	case PMI8994_HEALTH_GOOD:
++		*result = POWER_SUPPLY_HEALTH_GOOD;
++		break;
++	case PMI8994_HEALTH_UNKNOWN:
++	default:
++		*result = POWER_SUPPLY_HEALTH_UNKNOWN;
++		break;
++	}
++	return 0;
++}
++
++static const enum power_supply_property pmi8994_battery_properties[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_PRESENT,
++};
++
++static int pmi8994_battery_get_property(struct power_supply *psy,
++					 enum power_supply_property property,
++					 union power_supply_propval *value)
++{
++	struct pmi8994_status *status = power_supply_get_drvdata(psy);
++	bool present;
++	int ret;
++
++	switch (property) {
++	case POWER_SUPPLY_PROP_STATUS: {
++		int result;
++
++		ret = pmi8994_get_battery_status(status, &result);
++		if (ret)
++			return ret;
++		value->intval = result;
++		return 0;
++	}
++	case POWER_SUPPLY_PROP_CHARGE_TYPE: {
++		int result;
++
++		ret = pmi8994_get_charge_type(status, &result);
++		if (ret)
++			return ret;
++		value->intval = result;
++		return 0;
++	}
++	case POWER_SUPPLY_PROP_HEALTH: {
++		int result;
++
++		ret = pmi8994_get_jeita_health(status, &result);
++		if (ret)
++			return ret;
++		value->intval = result;
++		return 0;
++	}
++	case POWER_SUPPLY_PROP_PRESENT:
++		ret = pmi8994_get_battery_present(status, &present);
++		if (ret)
++			return ret;
++		value->intval = present;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const enum power_supply_property pmi8994_usb_properties[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++};
++
++static int pmi8994_usb_get_property(struct power_supply *psy,
++				    enum power_supply_property property,
++				    union power_supply_propval *value)
++{
++	struct pmi8994_status *status = power_supply_get_drvdata(psy);
++	bool online;
++	int ret;
++
++	if (property != POWER_SUPPLY_PROP_ONLINE)
++		return -EINVAL;
++	ret = pmi8994_get_usb_online(status, &online);
++	if (ret)
++		return ret;
++	value->intval = online;
++	return 0;
++}
++
++static const struct power_supply_desc pmi8994_battery_desc = {
++	.name = "battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = pmi8994_battery_properties,
++	.num_properties = ARRAY_SIZE(pmi8994_battery_properties),
++	.get_property = pmi8994_battery_get_property,
++};
++
++static const struct power_supply_desc pmi8994_usb_desc = {
++	.name = "usb",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.properties = pmi8994_usb_properties,
++	.num_properties = ARRAY_SIZE(pmi8994_usb_properties),
++	.get_property = pmi8994_usb_get_property,
++};
++
++static void pmi8994_poll_work(struct work_struct *work)
++{
++	struct pmi8994_status *status = container_of(
++		work, struct pmi8994_status, poll_work.work);
++	int values[PMI8994_STATUS_CACHE_ITEMS] = {};
++	int batt_status;
++	int charge_type;
++	int health;
++	unsigned int valid = 0;
++	bool online, present;
++	int battery_changed = 0;
++	int ret;
++
++	/* USB ONLINE has its own invalidation and recovery notification. */
++	ret = pmi8994_get_usb_online(status, &online);
++	if (!ret) {
++		if (pmi8994_cache_update(&status->usb_cache, 0, online))
++			power_supply_changed(status->usb);
++	} else {
++		if (pmi8994_cache_invalidate(&status->usb_cache, 0))
++			power_supply_changed(status->usb);
++	}
++
++	ret = pmi8994_get_battery_status(status, &batt_status);
++	if (!ret) {
++		values[PMI8994_CACHE_STATUS] = batt_status;
++		valid |= 1U << PMI8994_CACHE_STATUS;
++	} else {
++		battery_changed |= pmi8994_cache_invalidate(
++			&status->battery_cache, PMI8994_CACHE_STATUS);
++	}
++
++	ret = pmi8994_get_charge_type(status, &charge_type);
++	if (!ret) {
++		values[PMI8994_CACHE_CHARGE_TYPE] = charge_type;
++		valid |= 1U << PMI8994_CACHE_CHARGE_TYPE;
++	} else {
++		battery_changed |= pmi8994_cache_invalidate(
++			&status->battery_cache, PMI8994_CACHE_CHARGE_TYPE);
++	}
++
++	ret = pmi8994_get_jeita_health(status, &health);
++	if (!ret) {
++		values[PMI8994_CACHE_HEALTH] = health;
++		valid |= 1U << PMI8994_CACHE_HEALTH;
++	} else {
++		battery_changed |= pmi8994_cache_invalidate(
++			&status->battery_cache, PMI8994_CACHE_HEALTH);
++	}
++
++	ret = pmi8994_get_battery_present(status, &present);
++	if (!ret) {
++		values[PMI8994_CACHE_PRESENT] = present;
++		valid |= 1U << PMI8994_CACHE_PRESENT;
++	} else {
++		battery_changed |= pmi8994_cache_invalidate(
++			&status->battery_cache, PMI8994_CACHE_PRESENT);
++	}
++
++	battery_changed |= pmi8994_cache_update_mask(&status->battery_cache,
++						      valid, values);
++	if (battery_changed)
++		power_supply_changed(status->battery);
++	schedule_delayed_work(&status->poll_work,
++			      msecs_to_jiffies(PMI8994_STATUS_POLL_MS));
++}
++
++static int pmi8994_status_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct power_supply_config config = {};
++	struct pmi8994_status *status;
++	u32 base;
++	int ret;
++
++	ret = of_property_read_u32(dev->of_node, "reg", &base);
++	if (ret)
++		return dev_err_probe(dev, ret, "missing charger base reg\n");
++	if (base != PMI8994_CHGR_BASE)
++		return dev_err_probe(dev, -EINVAL,
++				     "unsupported charger base %#x\n", base);
++
++	status = devm_kzalloc(dev, sizeof(*status), GFP_KERNEL);
++	if (!status)
++		return -ENOMEM;
++	status->dev = dev;
++	status->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!status->regmap)
++		return dev_err_probe(dev, -ENODEV, "parent has no PMIC regmap\n");
++
++	config.drv_data = status;
++	config.of_node = dev->of_node;
++	status->battery = devm_power_supply_register(dev,
++						     &pmi8994_battery_desc,
++						     &config);
++	if (IS_ERR(status->battery))
++		return dev_err_probe(dev, PTR_ERR(status->battery),
++				     "register battery supply (name may be in use)\n");
++	status->usb = devm_power_supply_register(dev, &pmi8994_usb_desc,
++						 &config);
++	if (IS_ERR(status->usb))
++		return dev_err_probe(dev, PTR_ERR(status->usb),
++				     "register usb supply (name may be in use)\n");
++
++	ret = devm_delayed_work_autocancel(dev, &status->poll_work,
++					  pmi8994_poll_work);
++	if (ret)
++		return ret;
++	schedule_delayed_work(&status->poll_work, 0);
++	dev_info(dev, "read-only PMI8994 status supplies registered\n");
++	return 0;
++}
++
++static const struct of_device_id pmi8994_status_of_match[] = {
++	{ .compatible = "qcom,pmi8994-charger-status" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, pmi8994_status_of_match);
++
++static struct platform_driver pmi8994_status_driver = {
++	.probe = pmi8994_status_probe,
++	.driver = {
++		.name = "pmi8994-charger-status",
++		.of_match_table = pmi8994_status_of_match,
++	},
++};
++module_platform_driver(pmi8994_status_driver);
++
++MODULE_DESCRIPTION("Read-only PMI8994 charger status reporting");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/power/supply/pmi8994_status_logic.h b/drivers/power/supply/pmi8994_status_logic.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/power/supply/pmi8994_status_logic.h
+@@ -0,0 +1,208 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef PMI8994_STATUS_LOGIC_H
++#define PMI8994_STATUS_LOGIC_H
++
++/* Pure policy helpers shared with the host-only test. */
++#define PMI8994_STATUS_CACHE_ITEMS 4
++#define PMI8994_CACHE_STATUS 0
++#define PMI8994_CACHE_CHARGE_TYPE 1
++#define PMI8994_CACHE_HEALTH 2
++#define PMI8994_CACHE_PRESENT 3
++
++#define PMI8994_CHGR_BASE 0x1000U
++#define PMI8994_REG_CHGR_STS 0x100eU
++#define PMI8994_REG_CHGR_RT_STS 0x1010U
++#define PMI8994_REG_BAT_PRES_STATUS 0x1208U
++#define PMI8994_REG_BAT_IF_RT_STS 0x1210U
++#define PMI8994_REG_USBIN_RT_STS 0x1310U
++
++#define PMI8994_CHG_HOLD_OFF (1U << 3)
++#define PMI8994_CHG_TYPE_MASK (3U << 1)
++#define PMI8994_CHG_TYPE_NONE 0U
++#define PMI8994_CHG_TYPE_PRE 1U
++#define PMI8994_CHG_TYPE_FAST 2U
++#define PMI8994_CHG_TYPE_TAPER 3U
++#define PMI8994_CHG_INHIBIT (1U << 1)
++#define PMI8994_BAT_TCC_REACHED (1U << 7)
++#define PMI8994_BAT_PRES (1U << 7)
++#define PMI8994_BAT_MISSING (1U << 6)
++#define PMI8994_USBIN_UV (1U << 0)
++#define PMI8994_USBIN_OV (1U << 1)
++#define PMI8994_USBIN_SRC_DET (1U << 2)
++
++#define PMI8994_HOT_BAT_HARD (1U << 0)
++#define PMI8994_HOT_BAT_SOFT (1U << 1)
++#define PMI8994_COLD_BAT_HARD (1U << 2)
++#define PMI8994_COLD_BAT_SOFT (1U << 3)
++#define PMI8994_BAT_OV (1U << 4)
++#define PMI8994_BAT_TERM_MISSING (1U << 7)
++
++enum pmi8994_status_code {
++	PMI8994_STATUS_UNKNOWN,
++	PMI8994_STATUS_DISCHARGING,
++	PMI8994_STATUS_NOT_CHARGING,
++	PMI8994_STATUS_CHARGING,
++	PMI8994_STATUS_FULL,
++};
++
++enum pmi8994_charge_type_code {
++	PMI8994_TYPE_NONE,
++	PMI8994_TYPE_TRICKLE,
++	PMI8994_TYPE_FAST,
++	PMI8994_TYPE_UNKNOWN,
++};
++
++enum pmi8994_health_code {
++	PMI8994_HEALTH_UNKNOWN,
++	PMI8994_HEALTH_GOOD,
++	PMI8994_HEALTH_OVERHEAT,
++	PMI8994_HEALTH_OVERVOLTAGE,
++	PMI8994_HEALTH_COLD,
++	PMI8994_HEALTH_WARM,
++	PMI8994_HEALTH_COOL,
++};
++
++struct pmi8994_change_cache {
++	int value[PMI8994_STATUS_CACHE_ITEMS];
++	unsigned int valid;
++};
++
++static inline int pmi8994_input_is_online(unsigned int rt_sts)
++{
++	return (rt_sts & PMI8994_USBIN_SRC_DET) &&
++	       !(rt_sts & (PMI8994_USBIN_UV | PMI8994_USBIN_OV));
++}
++
++static inline int pmi8994_battery_is_present(unsigned int pres_sts,
++					      unsigned int rt_sts)
++{
++	return (pres_sts & PMI8994_BAT_PRES) &&
++	       !(rt_sts & PMI8994_BAT_MISSING);
++}
++
++/* A completed or inhibited cycle is decisive; don't read CHGR_STS then. */
++static inline int pmi8994_status_needs_phase(int input_valid,
++					     int battery_present,
++					     unsigned int chgr_rt_sts)
++{
++	return input_valid && battery_present &&
++	       !(chgr_rt_sts & (PMI8994_BAT_TCC_REACHED |
++				PMI8994_CHG_INHIBIT));
++}
++
++static inline enum pmi8994_status_code
++pmi8994_decide_status(int input_valid, int battery_present,
++		      unsigned int chgr_rt_sts, unsigned int chgr_sts)
++{
++	if (!battery_present)
++		return PMI8994_STATUS_UNKNOWN;
++	if (!input_valid)
++		return PMI8994_STATUS_DISCHARGING;
++	if (chgr_rt_sts & PMI8994_BAT_TCC_REACHED)
++		return PMI8994_STATUS_FULL;
++	if (chgr_rt_sts & PMI8994_CHG_INHIBIT)
++		return PMI8994_STATUS_NOT_CHARGING;
++	if ((chgr_sts & PMI8994_CHG_HOLD_OFF) ||
++	    (((chgr_sts & PMI8994_CHG_TYPE_MASK) >> 1) ==
++	     PMI8994_CHG_TYPE_NONE))
++		return PMI8994_STATUS_NOT_CHARGING;
++	return PMI8994_STATUS_CHARGING;
++}
++
++static inline enum pmi8994_charge_type_code
++pmi8994_decode_charge_type(unsigned int chgr_sts)
++{
++	unsigned int type = (chgr_sts & PMI8994_CHG_TYPE_MASK) >> 1;
++
++	if (chgr_sts & PMI8994_CHG_HOLD_OFF)
++		return PMI8994_TYPE_NONE;
++	switch (type) {
++	case PMI8994_CHG_TYPE_PRE:
++		return PMI8994_TYPE_TRICKLE;
++	case PMI8994_CHG_TYPE_FAST:
++		return PMI8994_TYPE_FAST;
++	case PMI8994_CHG_TYPE_TAPER:
++		return PMI8994_TYPE_UNKNOWN;
++	default:
++		return PMI8994_TYPE_NONE;
++	}
++}
++
++static inline enum pmi8994_health_code
++pmi8994_decode_jeita_health(unsigned int pres_sts, unsigned int bat_rt_sts)
++{
++	unsigned int hot = bat_rt_sts & (PMI8994_HOT_BAT_HARD |
++					PMI8994_HOT_BAT_SOFT);
++	unsigned int cold = bat_rt_sts & (PMI8994_COLD_BAT_HARD |
++					 PMI8994_COLD_BAT_SOFT);
++
++	if (!pmi8994_battery_is_present(pres_sts, bat_rt_sts) ||
++	    (bat_rt_sts & PMI8994_BAT_TERM_MISSING))
++		return PMI8994_HEALTH_UNKNOWN;
++	if (bat_rt_sts & PMI8994_BAT_OV)
++		return PMI8994_HEALTH_OVERVOLTAGE;
++	if (hot && cold)
++		return PMI8994_HEALTH_UNKNOWN;
++	if (bat_rt_sts & PMI8994_HOT_BAT_HARD)
++		return PMI8994_HEALTH_OVERHEAT;
++	if (bat_rt_sts & PMI8994_COLD_BAT_HARD)
++		return PMI8994_HEALTH_COLD;
++	if (bat_rt_sts & PMI8994_HOT_BAT_SOFT)
++		return PMI8994_HEALTH_WARM;
++	if (bat_rt_sts & PMI8994_COLD_BAT_SOFT)
++		return PMI8994_HEALTH_COOL;
++	return PMI8994_HEALTH_GOOD;
++}
++
++/* Called only after both the presence and USBIN reads succeeded. */
++static inline int pmi8994_status_from_errno(int error, int no_data_errno)
++{
++	return error ? -no_data_errno : 0;
++}
++
++static inline int pmi8994_status_read_allowed(unsigned int address)
++{
++	return address == PMI8994_REG_CHGR_STS ||
++	       address == PMI8994_REG_CHGR_RT_STS ||
++	       address == PMI8994_REG_BAT_PRES_STATUS ||
++	       address == PMI8994_REG_BAT_IF_RT_STS ||
++	       address == PMI8994_REG_USBIN_RT_STS;
++}
++
++static inline int pmi8994_cache_update(struct pmi8994_change_cache *cache,
++				       unsigned int item, int value)
++{
++	unsigned int bit = 1U << item;
++
++	if ((cache->valid & bit) && cache->value[item] == value)
++		return 0;
++	cache->value[item] = value;
++	cache->valid |= bit;
++	return 1;
++}
++
++/* Return true on valid -> invalid so callers can emit a change event. */
++static inline int pmi8994_cache_invalidate(struct pmi8994_change_cache *cache,
++					   unsigned int item)
++{
++	unsigned int bit = 1U << item;
++	int was_valid = !!(cache->valid & bit);
++
++	cache->valid &= ~bit;
++	return was_valid;
++}
++
++static inline int pmi8994_cache_update_mask(
++		struct pmi8994_change_cache *cache, unsigned int valid,
++		const int values[PMI8994_STATUS_CACHE_ITEMS])
++{
++	unsigned int item;
++	int changed = 0;
++
++	for (item = 0; item < PMI8994_STATUS_CACHE_ITEMS; item++)
++		if (valid & (1U << item))
++			changed |= pmi8994_cache_update(cache, item, values[item]);
++	return changed;
++}
++
++#endif /* PMI8994_STATUS_LOGIC_H */

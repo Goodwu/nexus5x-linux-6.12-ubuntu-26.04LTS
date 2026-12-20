@@ -95,6 +95,18 @@ differs from the device-verified research DTB in the learn-overlay content
 (see "DTB lineage" below). None of this establishes charging control: it
 is instrumentation only.
 
+## 0039: PMI8994 charging indicator
+
+- `0039-power-supply-pmi8994-status-and-led-provider.patch` adds the read-only
+  PMI8994 `battery` power_supply provider used by the charging LED triggers.
+- `dts/bullhead-learn.dtsi` enables the SID2 charger status node and the SID3
+  PMI8994 LPG red/green indicator channels. Red uses `battery-charging`; green
+  uses `battery-full`.
+- This was initially an offline candidate; it was subsequently booted on the
+  target Nexus 5X and loaded successfully. The actual battery state was
+  `Charging`, with the red LED trigger at brightness 255 and the green LED at
+  brightness 0. The Android channel mapping remains a board-level assumption.
+
 ## 0035–0037: Bullhead DWC3 USB fixes (VBUS override, USB2 PHY mux, logging)
 
 Content, in strict application order (0037 is an increment on top of

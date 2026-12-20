@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+#include <dt-bindings/leds/common.h>
 
 / {
 	chosen {
@@ -43,4 +44,39 @@
 &pm8994_pon {
 	mode-bootloader = <0x10>;
 	mode-recovery = <0x8>;
+};
+
+/* Read-only PMI8994 battery status and the physical charging indicator. */
+&spmi_bus {
+	pmic@2 {
+		charger@1000 {
+			compatible = "qcom,pmi8994-charger-status";
+			reg = <0x1000>;
+			status = "okay";
+		};
+	};
+
+	pmic@3 {
+		pwm {
+			compatible = "qcom,pmi8994-lpg";
+			status = "okay";
+			qcom,power-source = <1>;
+
+			led@2 {
+				reg = <2>;
+				color = <LED_COLOR_ID_GREEN>;
+				function = LED_FUNCTION_INDICATOR;
+				default-state = "off";
+				linux,default-trigger = "battery-full";
+			};
+
+			led@3 {
+				reg = <3>;
+				color = <LED_COLOR_ID_RED>;
+				function = LED_FUNCTION_INDICATOR;
+				default-state = "off";
+				linux,default-trigger = "battery-charging";
+			};
+		};
+	};
 };

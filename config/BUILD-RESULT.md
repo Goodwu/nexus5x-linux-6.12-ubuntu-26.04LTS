@@ -1,78 +1,54 @@
 # Baseline offline build result
 
-Status: **compiled successfully; not booted on a device**.
+Status: **clean-entry build completed; RAM boot and rev-10 LK flash exercised on the target phone**.
 
-Date: 2026-12-20 (Asia/Shanghai)
+Date: 2026-12-21 (Asia/Shanghai)
 
-## Inputs
+## Inputs and provenance
 
-- Kernel source: `linux-6.12.112.tar.xz` from kernel.org, SHA-256
-  `164dc9d1f6c93c61a15e1f071c48379b467f2b17c469cce7223471968208ed03`;
-  `scripts/fetch-sources.sh` now verifies this checksum before unpacking.
-- Kernel tree after `prepare-kernel.sh`: Linux 6.12.112 plus patches 0001–0038 and the tracked Bullhead DTS layer.
-- Final configuration: [`baseline.config`](baseline.config), SHA-256 `24a512254678f747670229ba2a4a9a5526d804fc369052f617ec916966e77273`.
-- Configuration intent fragment: [`fragment-baseline.config`](fragment-baseline.config), SHA-256 `961744244f82979be29109621c1590ce27b327263a725bc875a4a9a8f4822cb7`.
-- `olddefconfig` is idempotent: applying it to `baseline.config` produced the same SHA byte for byte.
+- Kernel source: `linux-6.12.112.tar.xz` from kernel.org, verified by `scripts/fetch-sources.sh`.
+- Final source commit: `307e1c4759791c08dfe9a73cccbf239bf8632527`.
+- Final configuration: [`baseline.config`](baseline.config), SHA-256 `948a3139fcab3ddb5ceffbe066336b374de87aa3abae464cc182d3d7e14c0c3c`.
+- Kernel release: `6.12.112-base-g307e1c475979`.
+- Final build directory: OMV clean isolation `nexus5x-public-fork-clean-20261221`.
+- Standard entry: `./scripts/build-baseline.sh`; `olddefconfig` was idempotent (`No change to .config`).
 
-## Build result
+The final input includes patch `0039-power-supply-pmi8994-status-and-led-provider.patch`, the LPG/charger-status DTS nodes, and `CONFIG_CHARGER_PMI8994_STATUS=m`.
 
-The build ran in an isolated OMV directory. Commands were equivalent to:
+## Final artifacts
 
-```text
-make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out Image.gz
-make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out modules
-make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out INSTALL_MOD_PATH=modules INSTALL_MOD_STRIP=1 modules_install
-depmod -b modules 6.12.112-base-ga309a048a646
-```
+- `Image.gz`: SHA-256 `7593f416dda542a78aba0cc31c65e0df9f50a32dce53512149aa7490389df61f`.
+- `initramfs.cpio.gz`: SHA-256 `d6b4442fb38b8d0f9364a97ca212860e9e0d1b3643077d40852d08036b8a5125`.
+- Module count: `423` `.ko` files.
+- `modules.dep`: SHA-256 `1aa2547f15f7f61521b3ae898d99cb391fedde084870d31c8a44d71eced10d73`.
+- `leds-qcom-lpg.ko`: SHA-256 `2ebc2fed457801e3aa651dc228dff13f19bbeb04f002d53427933b7d50ca5a5a`.
+- `pmi8994_charger_status.ko`: SHA-256 `07e0d3d1d8101660f975ed844c0069e8dea58f23813df9dc3e04e37b51792f28`.
+- rev-10 DTB: SHA-256 `f0ab1fb047c742f95c3edf1de1e894751f292879b972a7e52e53cfc2e97b8d41`.
+- rev-101 DTB: SHA-256 `e6ffc2b8de64d3c9028e4bc6e3d5996277ceefe0305c2f8534155839fdc2e5db`.
+- `boot-rev-10.img`: 16,334,848 bytes, SHA-256 `5ee0af398302504baed43b29369b07aa4fd210c73a9de1fe8dadc6a59a13b9e7`.
+- `boot-rev-101.img`: 16,334,848 bytes, SHA-256 `a4d53e60eeef502773c378844d0366dc8ac8a17a99a5e3cd9d6e5561a58889ff`.
 
-- Image.gz: exit `0`, SHA-256 `cb71d2a6cfc062d56fce69efa7d8c0e1010f069420f04b489ba98a55572da0cc`, size 9,228,492 bytes.
-- Modules: exit `0`.
-- Kernel release: `6.12.112-base-ga309a048a646`.
-- Module count: 422 `.ko` files after the charging modules were enabled as `=m`.
-- `Module.symvers` and depmod metadata were generated in the OMV output.
+## 32 MiB LK candidates
 
-Verified module outputs include:
+The LK packages use the 3-second sealed outer image `p37-PREIMAGE-0f581d4c.img`, SHA-256 `0f581d4c1f8954dd65b3e8847e19788381c6605ee18ad6698e6587f1ebc0a2ea`. `pack-lk32m.py` preserves the LK/Android outer and replaces only the Linux slot plus `N5XDBT0` descriptor.
 
-```text
-asix.ko                         ax88796b.ko
-nf_tables.ko                    nft_chain_nat.ko
-nft_nat.ko                      nft_masq.ko
-nft_compat.ko                   nft_log.ko
-nft_limit.ko                    nft_reject.ko
-nft_reject_inet.ko              nft_reject_ipv4.ko
-nft_reject_ipv6.ko              hidp.ko
-ath10k_pci.ko                   pmi8994_fg_psy.ko
-pmi8994_bcl_readonly.ko        smb1358-ro-status.ko
-```
+- `lk32m-rev-10.img`: exactly 33,554,432 bytes, SHA-256 `cf8f08dd1b9c03a70595ab596b0b1e6f0c0f47eb585c8ff5bdc85d441930dbab`.
+- `lk32m-rev-101.img`: exactly 33,554,432 bytes, SHA-256 `d099573bbc005f75bdb300b89f3cb28d422b9e39e6ccafd67558fdd9959937d0`.
 
-`uhid` and `pmi8994_charge_regs` are built in, so they correctly appear in
-`modules.builtin` rather than as separate `.ko` files.
+The sealed LK menu is the current 3-second candidate and contains `No key: Linux in 3 seconds`. The pinned LK2nd source snapshot is under `lk2nd/`; a complete LK2nd build tree is still required to rebuild the sealed outer image. The visible digit redraw has not been independently recorded on the target panel.
 
-## Build-order issue handled by the script
+## Device evidence
 
-The first clean `-j4` Image attempt exited `2` because the upstream MSM
-Makefile lets `msm_gem_submit.o` include `adreno/adreno_gpu.h` without sharing
-the `ADRENO_HEADERS` dependency. On a fresh output directory this can race
-`GENHDR`, producing `adreno_common.xml.h: No such file or directory`. The
-source tree was not changed. `scripts/build-kernel.sh` now runs the same
-`gen_header.py --no-validate` command used by the Makefile for all 20 generated
-XML headers before starting the parallel Image build. The rerun compiled
-`msm_gem_submit.o` and the Adreno objects, then Image.gz and all modules exited
-zero.
+The physical phone is `LG Nexus 5X rev 1.0`, so rev-10 was selected.
 
-## Scope of the evidence
+- `fastboot boot boot-rev-10.img`: send and boot both returned `OKAY`.
+- 423 modules were installed for the matching release; `depmod` and `modprobe` succeeded.
+- `pmi8994_charger_status` and `leds_qcom_lpg` loaded.
+- `battery`/`usb` power supplies and `green:indicator`/`red:indicator` LEDs appeared.
+- Green selected `[battery-full]` at brightness 255 while battery status was `Full` and USB was online; red selected `[battery-charging]` at brightness 0.
+- An earlier 5-second LK package was flashed to `boot`; the current 3-second package listed above has not been verified by that flash.
+- After reboot, Bluetooth required the existing per-device address provisioning overlay. Reading the phone's own persist `bdaddr.txt` read-only and applying `btmgmt public-addr` made hci0 `UP RUNNING`, BlueZ `Powered: yes`, and a short discovery produced 18 device events.
 
-This proves patch application, Kconfig resolution, Image.gz linking, full
-module compilation, module installation and the requested nft/ASIX/charging
-module closure. It does not prove that the combined image boots, that the
-combined DTS behaves on Bullhead, or that Bluetooth, Wi-Fi, USB NIC, nftables
-and charging work together. The individual device observations cited by the
-repository docs came from earlier kernel combinations.
+The public-fork includes `scripts/install-bluetooth-address-provisioning.sh`, the Bluetooth address service, and module loading for both indicator drivers. On a fresh reboot with the updated overlay installed, the address service finished successfully in approximately two seconds, hci0 was `UP RUNNING`, BlueZ reported `Powered: yes`, and discovery found nearby devices. On this BlueZ build `btmgmt` hangs with `/dev/null` as standard input; the script provides an empty pipe for noninteractive commands. The indicator modules also loaded on reboot.
 
-The original offline run stopped at kernel/Image/modules; it did not execute
-`build-initramfs.sh` or `build-bootimg.sh`. A later field attempt therefore
-used a historical `research/` ramdisk and exposed a source-mixing error during
-handoff. Commits `5d186e3` and `30696b8` add the single-source
-`build-baseline.sh` pipeline and provenance checks. Future boot artifacts must
-come from that pipeline; the original Image.gz/module result above is compile
-material, not a validated combined boot image.
+The earlier verification record is [`verification-public-fork-20261221/README.md`](../../research/bullhead-charge-port/indicator/verification-public-fork-20261221/README.md). The red indicator was observed while charging; no other phone address was used.

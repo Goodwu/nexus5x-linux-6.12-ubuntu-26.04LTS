@@ -62,6 +62,13 @@ for rev in rev-101 rev-10; do
 	$MAKE qcom/msm8992-lg-bullhead-$rev-learn.dtb
 done
 KVER=$(cat "$KOUT/include/config/kernel.release")
+# The charging indicator is part of this fork's baseline contract.  Keep the
+# two runtime modules together with the exact Image/DTB build that generated
+# them; do not silently fall back to a module from an older release.
+INDICATOR_LPG="$KOUT/drivers/leds/rgb/leds-qcom-lpg.ko"
+INDICATOR_STATUS="$KOUT/drivers/power/supply/pmi8994_charger_status.ko"
+test -s "$INDICATOR_LPG" || { echo "ERROR: missing $INDICATOR_LPG" >&2; exit 1; }
+test -s "$INDICATOR_STATUS" || { echo "ERROR: missing $INDICATOR_STATUS" >&2; exit 1; }
 # Full module set for the baseline root filesystem (/lib/modules/<release>).
 # CONFIG_MODVERSIONS is off, so the module tree must come from this exact build.
 rm -rf "$MODOUT"
@@ -81,6 +88,8 @@ SOURCE_COMMIT=$(git -C "$KSRC" rev-parse HEAD)
 		dtb="$KOUT/arch/arm64/boot/dts/qcom/msm8992-lg-bullhead-$rev-learn.dtb"
 		echo "${rev}_dtb_sha256=$(sha256sum "$dtb" | awk '{print $1}')"
 	done
+	echo "leds_qcom_lpg_sha256=$(sha256sum "$INDICATOR_LPG" | awk '{print $1}')"
+	echo "pmi8994_charger_status_sha256=$(sha256sum "$INDICATOR_STATUS" | awk '{print $1}')"
 	echo "modules_dep_sha256=$(sha256sum "$MODOUT/lib/modules/$KVER/modules.dep" | awk '{print $1}')"
 	echo "module_count=$(find "$MODOUT/lib/modules/$KVER" -name '*.ko' | wc -l | tr -d ' ')"
 } > "$KOUT/BUILD-PROVENANCE"

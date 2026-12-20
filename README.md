@@ -32,7 +32,9 @@ Persistent dual boot uses the bullhead-specific [`lk2nd` `bullhead-dualboot` bra
 
 The design replaces the stock **32 MiB `boot` partition layout** with a coordinated layout containing the LK payload, Android boot image, Linux boot image, and a descriptor. It is not a standalone LK image installation: writing only `lk2nd.img` to `boot` omits the other required slots and descriptor and can destroy the boot layout. Preserve a verified backup of the original `boot` partition and understand the complete layout and recovery path before changing it. This README intentionally provides no installation or image-wrapping command that has not been verified for this fork.
 
-At the LK menu, **Volume Up selects Linux**, **Volume Down selects Android**, and releasing all keys without a selection starts Linux after a **3-second countdown**. The LK documentation says a key held longer than 600 ms or a second, different key cancels selection and falls back to Android. Invalid descriptor data, unreadable Linux image data, a CRC mismatch, or an invalid Linux boot header also falls back to Android. Short key presses may be missed during a slow screen redraw.
+At the LK menu, **Volume Up selects Linux** and **Volume Down selects Android**. The current 32 MiB candidates use the sealed LK input recorded under [`lk2nd/`](lk2nd/README.md), from LK2nd commit `83108a35761e7e09613d0cf398e7fffb66c79227`. It displays `No key: Linux in 3 seconds`; the source snapshot includes the per-second menu callback. The visible digit redraw still needs an independent screen recording on this panel. The LK documentation says a key held longer than 600 ms or a second, different key cancels selection and falls back to Android. Invalid descriptor data, unreadable Linux image data, a CRC mismatch, or an invalid Linux boot header also falls back to Android. Short key presses may be missed during a slow screen redraw.
+
+`scripts/pack-lk32m.py` preserves the sealed LK outer image and Android slot byte-for-byte. It replaces the Linux slot and rewrites the `N5XDBT0` descriptor. Repacking a different Linux kernel therefore cannot change the LK menu implementation; the sealed 3-second base and its source snapshot are part of the current candidate provenance.
 
 ## Inherited upstream work and limitations
 
@@ -53,6 +55,20 @@ needed by the later work. The 2026-12-20 offline build produced Image.gz and
 422 modules with exit code 0. The earlier compiled image was not a valid
 end-to-end combined boot artifact because it reused a historical experimental
 ramdisk; future builds must use `build-baseline.sh`.
+
+To additionally assemble 32 MiB LK2nd boot-partition candidates, pass an
+explicit sealed LK/Android outer image:
+
+```sh
+scripts/build-baseline.sh --lk-base /path/to/sealed-32MiB-lk-image.img
+```
+
+This produces `out/lk32m-rev-10.img` and `out/lk32m-rev-101.img`. The fork
+contains the pinned Bullhead menu source snapshot but not a complete LK2nd build
+tree; `scripts/pack-lk32m.py` preserves the provided sealed LK outer and Android
+slot, replaces only the Linux slot, and rewrites the `N5XDBT0` descriptor.
+Without `--lk-base`, the standard build still
+produces the complete kernel, modules, initramfs, DTBs, and RAM-boot images.
 
 Important inherited hardware limitations remain:
 

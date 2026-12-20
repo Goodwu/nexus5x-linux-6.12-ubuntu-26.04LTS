@@ -87,9 +87,9 @@ Constraints of that scenario:
   do not claim all other causes were excluded.
 - Field Bluetooth setup: after firmware initialization the controller
   reported an unconfigured state with a missing public address. The only
-  address step was a read-only mount of the phone's `persist` partition
-  (ro,noload) to read its factory `bdaddr.txt`, followed by one operator
-  executed `btmgmt public-addr`. That command **may write the controller's
+  address step is a read-only mount of the phone's `persist` partition
+  (ro,noload) to read its factory `bdaddr.txt`, followed by the address service
+  executing `btmgmt public-addr` automatically. That command **may write the controller's
   non-volatile memory and its persistence across reboots is unknown**; it
   must not be described as read-only, purely temporary, or side-effect
  free. The public overlay provides `bullhead-bluetooth-address.service`; the
@@ -100,4 +100,5 @@ Constraints of that scenario:
 - Per-device data (board files, Bluetooth addresses, pairing keys, network
   credentials, machine identity, partition backups) must never enter a
   repository or a public artifact. Each device gets only its own data, and
-  `btmgmt public-addr` is run manually, per device, by the operator.
+  The service reads each device's address from its own persist partition; no
+  per-device address is stored in the repository or generic image.

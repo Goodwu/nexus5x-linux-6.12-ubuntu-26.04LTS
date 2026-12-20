@@ -6,6 +6,9 @@ export PATH
 
 log() { printf '%s\n' "bullhead-bluetooth-address: $*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
+# BlueZ 5.82's btmgmt cannot attach its event loop to /dev/null, the default
+# systemd stdin; a pipe lets its noninteractive commands actually run.
+mgmt() { printf '' | timeout -k 1 10 btmgmt --index 0 "$@"; }
 
 persist=/dev/disk/by-partlabel/persist
 run_root=/run/bullhead-bluetooth
@@ -26,7 +29,8 @@ mkdir -p "$mountpoint"
 mounted=0
 cleanup() {
 	if [ "$mounted" = 1 ]; then
-		umount "$mountpoint" || log "warning: could not unmount $mountpoint"
+		# Detach the temporary read-only mount during cleanup.
+		umount -l "$mountpoint" || log "warning: could not unmount $mountpoint"
 	fi
 }
 trap cleanup EXIT INT TERM
@@ -52,27 +56,27 @@ case "$address" in
 	00:00:00:00:00:00) die "zero Bluetooth address" ;;
 esac
 
-info=
-for _ in $(seq 1 60); do
-	info=$(btmgmt info 2>&1 || true)
-	printf '%s\n' "$info" | grep -Eq 'Controller|Unconfigured controller|public-address' && break
+info=$(mgmt info 2>&1 || true)
+if ! printf '%s\n' "$info" | grep -Fqi "$address"; then
+	set_ok=0
+	for _ in $(seq 1 10); do
+		if mgmt public-addr "$address"; then set_ok=1; break; fi
+		sleep 1
+	done
+	[ "$set_ok" = 1 ] || die "btmgmt public-addr failed"
+fi
+verified=0
+for _ in $(seq 1 10); do
+	info=$(mgmt info 2>&1 || true)
+	if printf '%s\n' "$info" | grep -Fqi "$address" &&
+		! printf '%s\n' "$info" | grep -Eq 'missing options:.*public-address'; then
+		verified=1
+		break
+	fi
 	sleep 1
 done
-[ -n "$info" ] || die "Bluetooth management controller did not appear"
-
-if printf '%s\n' "$info" | grep -Eq 'missing options:.*public-address' ||
-	! printf '%s\n' "$info" | grep -Fqi "$address"; then
-	log "setting public address from read-only persist source"
-	btmgmt public-addr "$address" || die "btmgmt public-addr failed"
-else
-	log "controller already reports the persist address"
-fi
-
-info=$(btmgmt info 2>&1 || true)
-printf '%s\n' "$info" | tee "$run_root/btmgmt-info"
-printf '%s\n' "$info" | grep -Eq 'missing options:.*public-address' &&
-	die "controller still reports missing public-address"
-printf '%s\n' "$info" | grep -Fqi "$address" ||
-	die "controller address does not match the persist source"
-bluetoothctl power on >/dev/null 2>&1 || die "bluetoothctl power on failed"
+[ "$verified" = 1 ] || die "controller address verification failed"
+printf '%s\n' "$info" > "$run_root/btmgmt-info"
+printf '' | timeout -k 1 10 bluetoothctl power on >/dev/null 2>&1 ||
+	log "Bluetooth power-on deferred to BlueZ"
 log "Bluetooth address provisioning completed"

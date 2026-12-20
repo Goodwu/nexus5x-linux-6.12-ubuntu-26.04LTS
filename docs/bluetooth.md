@@ -1,9 +1,8 @@
 # Bluetooth on Nexus 5X (QCA6174 over UART)
 
-Status: Kernel/firmware/BlueZ flow passed on a RAM-boot candidate. The
-persistent userspace integration below is the reference Debian overlay,
-including default address provisioning with a disable switch; the overlay has
-not yet been boot-tested as part of the combined base image.
+Status: Kernel/firmware/BlueZ flow and the persistent Debian userspace overlay
+passed on the combined base image. A fresh reboot completed address provisioning,
+powered hci0, and discovered nearby devices.
 
 ## What exists in the fork
 
@@ -48,6 +47,8 @@ The public overlay now carries the repeatable parts of the field setup:
   mounts `/dev/disk/by-partlabel/persist` as `ro,noload`, requires exactly one
   `bdaddr.txt`, validates the address, calls `btmgmt public-addr`, verifies that
   `public-address` is no longer missing, and runs `bluetoothctl power on`.
+  Its noninteractive `btmgmt` calls receive an empty pipe because BlueZ 5.82
+  can block when stdin is `/dev/null`.
 
 The reference rootfs setup enables the address service after installing the
 overlay:
@@ -69,10 +70,9 @@ harmful. To disable it, create
 `/etc/bullhead-bluetooth/address-provisioning.disable` and run
 `sudo systemctl disable --now bullhead-bluetooth-address.service`. Pairing and
 profile tests remain operator actions; this service does not pair devices or
-copy pairing keys. The failure mode is fail-closed: a missing or ambiguous
-persist source, invalid address, occupied mount, controller mismatch, or
-`bluetoothctl power on` failure stops the unit without blocking the rest of
-systemd.
+copy pairing keys. The persist source, address format, mount, and controller
+verification are fail-closed. Bluetooth power-on is best-effort after address
+provisioning because BlueZ may complete controller hotplug asynchronously.
 
 ## What was verified on the device (one RAM boot session, 2026-12-19)
 
@@ -98,11 +98,8 @@ systemd.
 
 ## Not verified
 
-- Reboot auto-recovery: the whole stack does **not** survive a reboot —
-  the kernel is RAM-booted, the module tree lived in `/run/bt`, the
-  firmware in `/run/bt-fw`; both are tmpfs and disappear. BlueZ and its
-  config are persistent, but post-reboot controller/pairing recovery was
-  never tested.
+- Long-term reboot stability beyond the verified fresh reboot, including
+  repeated controller resets, remains untested.
 - Persistence of the `btmgmt public-addr` write across reboots is unknown;
   if it is not persistent, the service reapplies the same factory address on
   the next boot.

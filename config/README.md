@@ -2,7 +2,7 @@
 
 | File | SHA-256 | What it is |
 |---|---|---|
-| [`baseline.config`](baseline.config) | `24a512254678f747670229ba2a4a9a5526d804fc369052f617ec916966e77273` | The full `.config` `scripts/build-kernel.sh` builds with. A fixed point of `olddefconfig`. |
+| [`baseline.config`](baseline.config) | `948a3139fcab3ddb5ceffbe066336b374de87aa3abae464cc182d3d7e14c0c3c` | The full `.config` `scripts/build-kernel.sh` builds with. A fixed point of `olddefconfig`, including `CHARGER_PMI8994_STATUS=m`. |
 | [`fragment-baseline.config`](fragment-baseline.config) | `961744244f82979be29109621c1590ce27b327263a725bc875a4a9a8f4822cb7` | The 23 options added on top of the device-tested trim configuration; kept as documentation of intent. |
 
 `CONFIG_LOCALVERSION="-base"`, so the release is `6.12.112-base-g<git-describe>`
@@ -34,7 +34,7 @@ also dropped things the baseline needs, so the fragment adds them back:
 | Bluetooth LE | `BT_LE=y`, `BT_LE_L2CAP_ECRED=y` | The QCA6174 keyboard is a BT5.0 LE HID device; the device-tested Bluetooth build used exactly these. `BT=m` stays. |
 | HID over BT | `UHID=y` | The keyboard test loaded `uhid.ko` by hand; built in here. |
 | USB NIC | `USB_USBNET=m`, `USB_NET_AX8817X=m`, `AX88796B_PHY=m` | The ASIX AX88772C adapter (`asix.ko`, `ax88796b.ko`). `USB_NET_AX8817X` is the 6.12.112 Kconfig name that produces `asix.ko`. `MII=m` and `PHYLIB=y` were already set. |
-| Charging read-only drivers | `PMI8994_FG_PSY=m`, `PMI8994_BCL_READONLY=m`, `SMB1358_RO_STATUS=m` | These three were loaded as out-of-tree `.ko` on the device. They are built from the tree here so the module set is complete. `PMI8994_CHARGE_REGS=y` (built-in) was already in the trim configuration. |
+| Charging read-only drivers | `PMI8994_FG_PSY=m`, `PMI8994_BCL_READONLY=m`, `SMB1358_RO_STATUS=m`, `CHARGER_PMI8994_STATUS=m` | These read-only drivers are built from the tree so the module set is complete. `CHARGER_PMI8994_STATUS` also supplies the `battery` power_supply consumed by the charging LED triggers. `PMI8994_CHARGE_REGS=y` (built-in) was already in the trim configuration. |
 | nftables (minimal) | `NF_TABLES=m`, `NF_TABLES_{INET,NETDEV,IPV4,IPV6,ARP}=y`, `NFT_{NAT,MASQ,COMPAT,LOG,LIMIT,REJECT,REJECT_INET}=m` | Enough for `nftables.service` to start and for basic NAT/filter rules. `NF_CONNTRACK=m`, `NF_NAT=m` and `NETFILTER_XTABLES=m` were already set. |
 
 Kconfig names that differ from what one might expect on 6.12.112:
