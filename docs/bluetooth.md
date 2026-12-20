@@ -1,8 +1,9 @@
 # Bluetooth on Nexus 5X (QCA6174 over UART)
 
-Status: Tested on device — kernel/firmware/BlueZ flow passed on a RAM-boot
-candidate; the persistent userspace integration below is the reference Debian
-overlay, including default address provisioning with a disable switch.
+Status: Kernel/firmware/BlueZ flow passed on a RAM-boot candidate. The
+persistent userspace integration below is the reference Debian overlay,
+including default address provisioning with a disable switch; the overlay has
+not yet been boot-tested as part of the combined base image.
 
 ## What exists in the fork
 
