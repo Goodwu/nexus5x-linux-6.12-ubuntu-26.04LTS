@@ -196,9 +196,11 @@ field-tested images is neither claimed nor expected.
 
 - 0026–0029 verbatim from `research/bullhead-rtc-xattr/v7-patch-series/`
   (`0001`–`0004`, only the filename prefix changed).
-- 0030–0034 verbatim from
+- 0030–0033 are verbatim from
   `research/bullhead-charge-port/patch-series-20261220/patches/`
-  (`0001`–`0005`, only the filename prefix changed).
+  (`0001`–`0004`, only the filename prefix changed). 0034 is synchronized
+  with the corrected `0005` DT patch; its SHA-256 is
+  `dc7efeaac603a812560a3613d5b6ffe00ac00aefa4b33e5934d7ba5bb6019d9e`.
 - 0035–0038 verbatim from the former `local-patches/linux/` directory.
 - The historical `local-patches/` records — the LK2nd USB-mux patch (which
   cannot be applied to the published branch; it was generated against a

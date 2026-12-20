@@ -7,7 +7,10 @@ in this work.
 ## The five read-only drivers and their DT nodes
 
 The five-patch read-only series (patch series dated 2026-12-20; all five
-`git am` cleanly on the frozen baseline `35da69331` with rc=0):
+`git am` cleanly on the frozen baseline `35da69331` with rc=0) is mirrored in
+the public fork as patches `0030`–`0034`. Public-fork `0034` is synchronized
+with the corrected DT patch SHA
+`dc7efeaac603a812560a3613d5b6ffe00ac00aefa4b33e5934d7ba5bb6019d9e`.
 
 | Patch | Content | Offline build state |
 |---|---|---|
@@ -18,9 +21,9 @@ The five-patch read-only series (patch series dated 2026-12-20; all five
 | 0005 | DT nodes: BCL and VADC (batt_therm + reference channels) under `pmic@2`, SMB1358 `smb1358-status@1c` + QUP6 FIFO handling, FG `fg@4000` | rev-10/rev-101 DTC rc=0 |
 
 Node placement: the three PMI nodes are direct children of `pmic@2` in
-`pmi8994.dtsi`; SMB1358 and the QUP6 extension live in the board dtsi; the
-QUP6 `dmas` deletion is in `msm8994.dtsi`. Both board revisions inherit
-everything. The series implements **no MEMIF transport**, no OTG patches,
+`pmi8994.dtsi`; SMB1358 and the QUP6 extension live in the Bullhead board
+dtsi; the QUP6 `dmas`/`dma-names` deletion is scoped to the Bullhead `&blsp1_i2c6`
+overlay. Both board revisions inherit everything. The series implements **no MEMIF transport**, no OTG patches,
 no FUSB301 driver, no main-charger control: four read-only drivers (regmap
 reads / I2C reads) and pure node descriptions.
 
@@ -70,6 +73,22 @@ verified by decompilation: QUP6 `status = "okay"` with **no `dmas` and no
 `dma-names`**, and the DTS diff against the pre-image was exactly the two
 deleted lines. QUP6 then falls back to the i2c-qup nodma FIFO path, which
 is sufficient for the SMB1358's 4-byte register reads.
+
+## Corrected DT bind validation (2026-12-20)
+
+The corrected series was boot-tested in two temporary RAM images with the old
+`6.12.112-bullhead-learn-g35da693311a4-dirty` kernel. Both images showed the
+expected BCL, FG, and SMB1358 driver binds and readable read-only attributes;
+the SMB1358 client was `0-001c`. The evidence package did not record a complete
+serial/board identity for each boot, so it does not independently prove an
+`rev-101` physical board or the current `-base` kernel. It also records VADC
+probe `-ETIMEDOUT` on both revisions, and the charge-register helper loaded
+without a proven probe or register read. See
+[`research/bullhead-charge-port/device-validation-20261220/DEVICE-RESULT.md`](../../research/bullhead-charge-port/device-validation-20261220/DEVICE-RESULT.md)
+for the full boundary.
+
+The public-fork `-base` image still needs a fresh build and normal-system bind
+check before this corrected DT series can be called accepted for the baseline.
 
 ## Known boundaries (read before trusting any number)
 

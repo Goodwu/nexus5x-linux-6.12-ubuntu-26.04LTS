@@ -1,15 +1,16 @@
-From 35a0bfe697051bde9b743687fd9ff3d71e78b3b9 Mon Sep 17 00:00:00 2001
+From c8ddb7e5aa6fc26175995847ed0cf585f3d2c98b Mon Sep 17 00:00:00 2001
 From: bullhead-readonly <readonly@bullhead.local>
 Date: Sun, 20 Dec 2026 10:38:03 +0800
 Subject: [PATCH] arm64: dts: qcom: bullhead: add charge-port research DT nodes
 
 Adds the five device-tree changes used by the read-only charging
-research on LG Nexus 5X (bullhead) rev-10 and rev-101, as verified
-on device via single-shot `fastboot boot` RAM images (no partition
-was ever flashed; boot_id recorded per change below). All nodes are
-additive except the QUP6 DMA property removal, which switches that
-bus to the FIFO (PIO) fallback exactly like the already-enabled
-BLSP2 QUP5 bus for the FUSB301 controller.
+research on LG Nexus 5X (bullhead) rev-10 and rev-101. The node
+evidence below comes from specialized merged/FIFO DTB RAM images
+(no partition was ever flashed; boot_id recorded per change below),
+not from the base release DTBs. All nodes are
+additive except the QUP6 DMA property removal, which selects the
+FIFO (PIO) fallback. The specialized device DT also contains a separate
+FUSB301 controller on BLSP2 QUP5; this base DTS does not add it.
 
 Sources of each node (all previously device-verified):
 
@@ -24,9 +25,10 @@ Sources of each node (all previously device-verified):
    every raw read write ADC control registers (upstream driver
    behaviour); values are raw codes, never temperatures.
 
-2. PMI8994 (SID 2) bcl-readonly@4200 BCL fg_user_adc (reg <0x4200>,
-   status okay, three properties only) so the experimental read-only
-   bcl_readonly module binds. Same boot_id 518e7f86: node created,
+2. PMI8994 (SID 2) bcl-readonly@4200 BCL fg_user_adc (compatible
+   qcom,pmi8994-bcl-readonly, reg <0x4200>, status okay, three
+   properties only) so the experimental read-only bcl_readonly module
+   binds. Same boot_id 518e7f86: node created,
    module probed with zero I/O, raw vbat/ibat bytes only; no
    physical units, no calibration (0x4260-0x4265 unread), no
    current direction or net-current semantics established.
@@ -40,11 +42,13 @@ Sources of each node (all previously device-verified):
    "pmi8994-fg", capacity read 92.
 
 4. SMB1358 read-only status client smb1358-status@1c on the QUP6
-   I2C bus (compatible fcs,fusb301, reg <0x1c>, status
-   okay). QUP6 also gets status = "okay" and drops `dmas` /
+   I2C bus (compatible qcom,smb1358-status, reg <0x1c>, status
+   okay). The FUSB301 compatible belongs to a different controller; this
+   base DTS does not add a FUSB301 node and it is not the SMB1358 node here.
+   QUP6 also gets status = "okay" and drops `dmas` /
    `dma-names` so i2c_qup uses the FIFO fallback like the working
    BLSP2 QUP5 bus (the BLSP1 BAM DMA controller fails -EINVAL here).
-   Device-verified in RAM boot of the FIFO image ee42a5a9...,
+   Evidence came from the specialized FIFO image ee42a5a9...,
    boot_id 6899adb5-76c6-4cf0-b57c-4b58686d7c00: i2c client 1-001c
    created, driver bound, cfg_14=0xd6 version1=0x20 cmd=0
    status=0x80, fg soc_raw=0x88.
@@ -53,11 +57,13 @@ Sources of each node (all previously device-verified):
    charger@1200, properties limited to compatible/reg/status so
    it cannot match the vendor bcl_peripheral driver.
 
-The nodes are placed in the shared qcom dtsi files (pmi8994.dtsi,
-msm8992-lg-bullhead.dtsi, msm8994.dtsi) so both
+The nodes are placed in qcom dtsi files (pmi8994.dtsi and
+msm8992-lg-bullhead.dtsi) so both
 msm8992-lg-bullhead-rev-10.dtb and msm8992-lg-bullhead-rev-101.dtb
-carry them; no new dts or dtsi files are added. The boards built
-from msm8992-lg-bullhead.dtsi lack the bootloader framebuffer,
+carry them; no new dts or dtsi files are added. The `/delete-property/`
+commands are in the Bullhead `&blsp1_i2c6` overlay, so this patch does not
+remove DMA properties from unrelated boards inheriting `msm8994.dtsi`.
+The boards built from msm8992-lg-bullhead.dtsi lack the bootloader framebuffer,
 mdss/display, CPR, cpufreq, thermal-zone, touch and wifi nodes that
 the vendor-shaped on-device DTB carries; applying this series does
 not close that gap and such DTBs are for register-level research
@@ -70,12 +76,11 @@ inherent to the upstream VADC driver and are called out in the
 series README).
 ---
  .../boot/dts/qcom/msm8992-lg-bullhead.dtsi    | 11 +++
- arch/arm64/boot/dts/qcom/msm8994.dtsi         |  2 -
  arch/arm64/boot/dts/qcom/pmi8994.dtsi         | 81 +++++++++++++++++++
- 3 files changed, 92 insertions(+), 2 deletions(-)
+ 2 files changed, 92 insertions(+)
 
 diff --git a/arch/arm64/boot/dts/qcom/msm8992-lg-bullhead.dtsi b/arch/arm64/boot/dts/qcom/msm8992-lg-bullhead.dtsi
-index b8f2a01bc..700a9d21e 100644
+index b8f2a01..a27258e 100644
 --- a/arch/arm64/boot/dts/qcom/msm8992-lg-bullhead.dtsi
 +++ b/arch/arm64/boot/dts/qcom/msm8992-lg-bullhead.dtsi
 @@ -300,3 +300,14 @@ &sdhc1 {
@@ -88,26 +93,13 @@ index b8f2a01bc..700a9d21e 100644
 +	/delete-property/ dma-names;
 +
 +	smb1358-status@1c {
-+		compatible = "fcs,fusb301";
++		compatible = "qcom,smb1358-status";
 +		reg = <0x1c>;
 +		status = "okay";
 +	};
 +};
-diff --git a/arch/arm64/boot/dts/qcom/msm8994.dtsi b/arch/arm64/boot/dts/qcom/msm8994.dtsi
-index 8a7de1dba..70c1b33b2 100644
---- a/arch/arm64/boot/dts/qcom/msm8994.dtsi
-+++ b/arch/arm64/boot/dts/qcom/msm8994.dtsi
-@@ -644,8 +644,6 @@ blsp1_i2c6: i2c@f9928000 {
- 				 <&gcc GCC_BLSP1_AHB_CLK>;
- 			clock-names = "core", "iface";
- 			clock-frequency = <400000>;
--			dmas = <&blsp1_dma 22>, <&blsp1_dma 23>;
--			dma-names = "tx", "rx";
- 			pinctrl-names = "default", "sleep";
- 			pinctrl-0 = <&i2c6_default>;
- 			pinctrl-1 = <&i2c6_sleep>;
 diff --git a/arch/arm64/boot/dts/qcom/pmi8994.dtsi b/arch/arm64/boot/dts/qcom/pmi8994.dtsi
-index 9ee59e6d2..bc4075423 100644
+index 9ee59e6..474dfa2 100644
 --- a/arch/arm64/boot/dts/qcom/pmi8994.dtsi
 +++ b/arch/arm64/boot/dts/qcom/pmi8994.dtsi
 @@ -10,6 +10,87 @@ pmic@2 {
@@ -184,7 +176,7 @@ index 9ee59e6d2..bc4075423 100644
 +		};
 +
 +		bcl@4200 {
-+			compatible = "qcom,pmi8994-bcl";
++			compatible = "qcom,pmi8994-bcl-readonly";
 +			reg = <0x4200>;
 +			status = "okay";
 +		};
