@@ -32,7 +32,7 @@ cp "$TOP/debian/initramfs/init" "$STAGE/init"
 chmod 0755 "$STAGE/init"
 cp "$TOP/out/busybox/busybox" "$STAGE/bin/busybox"
 # The Debian handoff init uses these BusyBox applets before switch_root.
-for applet in mount mdev sleep switch_root; do
+for applet in cat mkdir mount mdev sleep switch_root umount; do
 	ln -s /bin/busybox "$STAGE/bin/$applet"
 done
 # reboot-to bootloader|recovery: BusyBox's reboot cannot pass a reason
