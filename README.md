@@ -42,13 +42,17 @@ The upstream build scripts reset/clean generated trees and build the upstream RA
 
 The follow-on baseline is the full trim-derived configuration in
 [`config/baseline.config`](config/baseline.config), built by
-[`scripts/build-kernel.sh`](scripts/build-kernel.sh). It keeps the trim
-charging/RTC, USB NCM and ath10k support, and adds the Bluetooth LE/UHID,
+[`scripts/build-baseline.sh`](scripts/build-baseline.sh). That single entry
+point fetches pinned sources, builds the kernel and BusyBox, installs the exact
+release's modules, generates the Debian handoff initramfs, and then creates the
+fastboot images. Provenance checks refuse to mix a different source commit,
+config, release, Image.gz, modules.dep, or firmware manifest. It keeps the
+trim charging/RTC, USB NCM and ath10k support, and adds the Bluetooth LE/UHID,
 ASIX USB NIC, three read-only charging modules, and minimal nftables modules
 needed by the later work. The 2026-12-20 offline build produced Image.gz and
-422 modules with exit code 0. This is a reproducible compile baseline, not a
-device-tested combined image: the individual Bluetooth, Wi-Fi, charging, RTC
-and RPM observations came from earlier kernel combinations.
+422 modules with exit code 0. The earlier compiled image was not a valid
+end-to-end combined boot artifact because it reused a historical experimental
+ramdisk; future builds must use `build-baseline.sh`.
 
 Important inherited hardware limitations remain:
 

@@ -69,6 +69,21 @@ make -C "$KSRC" O="$KOUT" INSTALL_MOD_PATH="$MODOUT" INSTALL_MOD_STRIP=1 \
 	modules_install
 depmod -b "$MODOUT" "$KVER"
 echo "modules installed: $(find "$MODOUT" -name '*.ko' | wc -l) under $MODOUT/lib/modules/$KVER"
+IMAGE_SHA=$(sha256sum "$KOUT/arch/arm64/boot/Image.gz" | awk '{print $1}')
+CONFIG_SHA=$(sha256sum "$KOUT/.config" | awk '{print $1}')
+SOURCE_COMMIT=$(git -C "$KSRC" rev-parse HEAD)
+{
+	echo "source_commit=$SOURCE_COMMIT"
+	echo "config_sha256=$CONFIG_SHA"
+	echo "release=$KVER"
+	echo "image_gz_sha256=$IMAGE_SHA"
+	for rev in rev-101 rev-10; do
+		dtb="$KOUT/arch/arm64/boot/dts/qcom/msm8992-lg-bullhead-$rev-learn.dtb"
+		echo "${rev}_dtb_sha256=$(sha256sum "$dtb" | awk '{print $1}')"
+	done
+	echo "modules_dep_sha256=$(sha256sum "$MODOUT/lib/modules/$KVER/modules.dep" | awk '{print $1}')"
+	echo "module_count=$(find "$MODOUT/lib/modules/$KVER" -name '*.ko' | wc -l | tr -d ' ')"
+} > "$KOUT/BUILD-PROVENANCE"
 # LK (aboot) loads a 64-bit kernel at 0x80000 and the DTB at 0x1e00000.
 # The arm64 Image header (offset 16) holds the full in-memory size incl. BSS.
 size=$(od -An -t u8 -j 16 -N 8 "$KOUT/arch/arm64/boot/Image" | tr -d ' ')

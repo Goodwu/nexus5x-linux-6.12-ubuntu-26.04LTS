@@ -34,6 +34,15 @@ sha256sum -c <<'SUMS'
 cca23b697d4a08d8146893985f8196960106a936de74d9a60d6e70cca79d46eb  linux-firmware/a420_pfp.fw
 be904cd28cb292b80cdb6cf412ab0d9159d431671e987ad433c1f62e0988a9bc  linux-firmware/LICENSE.qcom
 SUMS
+cat > linux-firmware/SHA256SUMS.local <<'SUMS'
+04d3bad5efa3f9fbe3ba53fd3e25fa9b0585ed227eea8111303b4e08861f979d  firmware-6.bin
+8ce5c6ea0542bf4aac31fc3ae16a39792ad22d0eae4543063fac56fb3380f021  notice_ath10k_firmware-6.txt
+92eec693a0a9ec460be6bb3ff9e22b259b2f906eddd2984dd90654b5ecfa0f18  regulatory.db
+4242d15defb0608b917a2c3cd0dbea21c026a4acc905093e8947dd494c2e26b1  regulatory.db.p7s
+52eced2d9a908651d3f34ad5f68fc5f17d2c46c00b20530bbf1bedd54e5d5512  a420_pm4.fw
+cca23b697d4a08d8146893985f8196960106a936de74d9a60d6e70cca79d46eb  a420_pfp.fw
+be904cd28cb292b80cdb6cf412ab0d9159d431671e987ad433c1f62e0988a9bc  LICENSE.qcom
+SUMS
 cd "$TOP/src"
 [ -d linux-6.12.112 ] || tar xf ../downloads/linux-6.12.112.tar.xz
 [ -d busybox-1.36.1 ] || tar xf ../downloads/busybox-1.36.1.tar.bz2

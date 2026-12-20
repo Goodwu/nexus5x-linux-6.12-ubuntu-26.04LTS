@@ -3,6 +3,28 @@
 set -euo pipefail
 TOP=$(cd "$(dirname "$0")/.." && pwd)
 K=$TOP/out/kernel/arch/arm64/boot
+KOUT=$TOP/out/kernel
+KPROV=$KOUT/BUILD-PROVENANCE
+IPROV=$TOP/out/INITRAMFS-PROVENANCE
+KVER=$(cat "$KOUT/include/config/kernel.release")
+[ -s "$KPROV" ] && [ -s "$IPROV" ] || { echo "ERROR: missing kernel/initramfs provenance; run build-baseline.sh" >&2; exit 1; }
+[ -s "$TOP/out/initramfs.cpio.gz" ] || { echo "ERROR: initramfs.cpio.gz is missing" >&2; exit 1; }
+[ -s "$TOP/out/modules/lib/modules/$KVER/modules.dep" ] || { echo "ERROR: modules for $KVER are missing" >&2; exit 1; }
+for key in source_commit config_sha256 release image_gz_sha256 modules_dep_sha256; do
+	kv=$(awk -F= -v k="$key" '$1==k{print $2}' "$KPROV")
+	iv=$(awk -F= -v k="$key" '$1==k{print $2}' "$IPROV")
+	[ -n "$kv" ] && [ "$kv" = "$iv" ] || { echo "ERROR: provenance mismatch for $key" >&2; exit 1; }
+done
+image_sha=$(sha256sum "$K/Image.gz" | awk '{print $1}')
+[ "$image_sha" = "$(awk -F= '$1=="image_gz_sha256"{print $2}' "$KPROV")" ] || { echo "ERROR: Image.gz is not the proven kernel output" >&2; exit 1; }
+ramdisk_sha=$(sha256sum "$TOP/out/initramfs.cpio.gz" | awk '{print $1}')
+[ "$ramdisk_sha" = "$(awk -F= '$1=="ramdisk_sha256"{print $2}' "$IPROV")" ] || { echo "ERROR: initramfs.cpio.gz changed after build-initramfs.sh" >&2; exit 1; }
+for rev in rev-101 rev-10; do
+	dtb="$K/dts/qcom/msm8992-lg-bullhead-$rev-learn.dtb"
+	actual=$(sha256sum "$dtb" | awk '{print $1}')
+	expected=$(awk -F= -v k="${rev}_dtb_sha256" '$1==k{print $2}' "$KPROV")
+	[ -n "$expected" ] && [ "$actual" = "$expected" ] || { echo "ERROR: DTB $rev is not the proven output" >&2; exit 1; }
+done
 # clk/pd/regulator_ignore_unused: keep what LK switched on alive (the display
 # pipeline until the msm driver takes it over, rails nothing claims yet).
 # msm.vram + cma: the MDP has no IOMMU here and scans out of a contiguous
