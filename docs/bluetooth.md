@@ -1,7 +1,8 @@
 # Bluetooth on Nexus 5X (QCA6174 over UART)
 
-Status: Tested on device — RAM-boot candidate, limited scope (see below);
-nothing here ships as a persistent deployment.
+Status: Tested on device — kernel/firmware/BlueZ flow passed on a RAM-boot
+candidate; the persistent userspace integration below is the reference Debian
+overlay, including default address provisioning with a disable switch.
 
 ## What exists in the fork
 
@@ -29,6 +30,48 @@ nothing here ships as a persistent deployment.
 - User space: BlueZ 5.82-1.1 (Debian trixie) plus 4 dependency packages
   were installed on the device rootfs with owner authorization;
   `bluetooth.service` enabled.
+
+## Persistent userspace integration
+
+The public overlay now carries the repeatable parts of the field setup:
+
+- [`debian/packages/base-packages.list`](../debian/packages/base-packages.list)
+  includes `bluez` and `firmware-atheros`. The latter must come from a Debian
+  source with `non-free-firmware` enabled; QCA Rome files are not copied into
+  this repository.
+- [`debian/overlay/etc/modules-load.d/bullhead-bluetooth.conf`](../debian/overlay/etc/modules-load.d/bullhead-bluetooth.conf)
+  loads `hci_uart` and `hidp` through the normal systemd module path.
+- [`debian/overlay/usr/lib/systemd/system/bullhead-bluetooth-address.service`](../debian/overlay/usr/lib/systemd/system/bullhead-bluetooth-address.service)
+  starts after BlueZ and is enabled with the reference rootfs setup.
+- [`debian/overlay/usr/local/libexec/bullhead-bluetooth-address`](../debian/overlay/usr/local/libexec/bullhead-bluetooth-address)
+  mounts `/dev/disk/by-partlabel/persist` as `ro,noload`, requires exactly one
+  `bdaddr.txt`, validates the address, calls `btmgmt public-addr`, verifies that
+  `public-address` is no longer missing, and runs `bluetoothctl power on`.
+
+The reference rootfs setup enables the address service after installing the
+overlay:
+
+```sh
+sudo install -d -m 0755 /etc/bullhead-bluetooth
+sudo systemctl enable --now bullhead-bluetooth-address.service
+```
+
+The service reads the address only from the mounted Android `persist` partition;
+it never stores the device address in the repository or a generic image. It
+refuses a second persist mount, requires exactly one valid non-multicast
+`bdaddr.txt`, and verifies the controller reports the same address after the
+mgmt operation. If the controller has no address or a different address, the
+service writes the persist address; if it already matches, it does not write.
+If the controller does not retain the address across reboot, the next boot
+re-applies the same address. No evidence shows that repeating this operation is
+harmful. To disable it, create
+`/etc/bullhead-bluetooth/address-provisioning.disable` and run
+`sudo systemctl disable --now bullhead-bluetooth-address.service`. Pairing and
+profile tests remain operator actions; this service does not pair devices or
+copy pairing keys. The failure mode is fail-closed: a missing or ambiguous
+persist source, invalid address, occupied mount, controller mismatch, or
+`bluetoothctl power on` failure stops the unit without blocking the rest of
+systemd.
 
 ## What was verified on the device (one RAM boot session, 2026-12-19)
 
@@ -59,8 +102,9 @@ nothing here ships as a persistent deployment.
   firmware in `/run/bt-fw`; both are tmpfs and disappear. BlueZ and its
   config are persistent, but post-reboot controller/pairing recovery was
   never tested.
-- Persistence of the `btmgmt public-addr` write across reboots (unknown;
-  it is a vendor mgmt operation that may touch controller NVM).
+- Persistence of the `btmgmt public-addr` write across reboots is unknown;
+  if it is not persistent, the service reapplies the same factory address on
+  the next boot.
 - `Frame reassembly failed (-84)`: each of the two successful firmware
   downloads was accompanied by exactly one `-84` line; setup still
   completed. Root cause and long-term impact unknown. (A `-2` patch
@@ -70,20 +114,12 @@ nothing here ships as a persistent deployment.
 - Long-term stability, data/audio profiles, rfkill behavior, and
   `hci_qca` failure-retry interactions with manual resets.
 
-## Five open automation gaps for persistent deployment
-
-Everything above was manual SSH work; no idempotent script or systemd unit
-exists. For a persistent deployment these are undesigned and unimplemented:
+## Remaining deployment boundaries
 
 1. Kernel/DTB on-disk scheme (currently one-shot `fastboot boot`; a reboot
    returns to the baseline).
-2. Persistent module tree and a load service (currently `/run/bt` plus a
-   manual `modprobe -d /run -S <release>`).
-3. Firmware installed under `/lib/firmware/qca/` (currently the temporary
-   `/run/bt-fw` search path).
-4. Per-device BD address provisioning: an automatic read-only persist read
-   plus `btmgmt public-addr` flow, and confirmation of its vendor-level
-   persistence.
-5. Recovery and rollback paths, including stop-signal monitoring
+2. The service's `btmgmt public-addr` write has not been proved persistent
+   across reboot; reapplication on the next boot is supported.
+3. Recovery and rollback paths, including stop-signal monitoring
    (Wi‑Fi loss, GPIO9/19 mismatch, boot regression, new persistent RPM
    errors, zeroed/odd addresses, HCI timeouts or repeated resets).

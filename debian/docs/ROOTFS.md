@@ -92,7 +92,11 @@ Constraints of that scenario:
   executed `btmgmt public-addr`. That command **may write the controller's
   non-volatile memory and its persistence across reboots is unknown**; it
   must not be described as read-only, purely temporary, or side-effect
-  free. No automatic address provisioning exists in the build or at boot.
+ free. The public overlay provides `bullhead-bluetooth-address.service`; the
+ reference rootfs setup enables it. If the controller does not retain the
+ address across reboot, the service reapplies the same address from persist on
+ the next boot. Create `/etc/bullhead-bluetooth/address-provisioning.disable`
+ and disable the unit to stop it.
 - Per-device data (board files, Bluetooth addresses, pairing keys, network
   credentials, machine identity, partition backups) must never enter a
   repository or a public artifact. Each device gets only its own data, and

@@ -107,9 +107,11 @@ A later reproduction pass added a public reference configuration for the
 base system and the wireless setup. All paths below are relative to this
 directory:
 
-- [`overlay/`](overlay/) — the five static files (USB NCM gadget, service
-  unit, two networkd networks, and a credential-free wpa_supplicant
-  template) plus [`packages/base-packages.list`](packages/base-packages.list).
+- [`overlay/`](overlay/) — the USB NCM, network, and credential-free
+  wpa_supplicant reference files plus the Bluetooth modules-load file, default
+  address service, and its helper; see
+  [`packages/base-packages.list`](packages/base-packages.list) for `bluez` and
+  `firmware-atheros`.
   This is a **public rebuild reference configuration, not a byte-for-byte
   backup** of the files that existed on the phone; package versions and
   credentials are not locked. How to install them in an isolated

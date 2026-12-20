@@ -1,0 +1,78 @@
+#!/bin/sh
+set -eu
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+log() { printf '%s\n' "bullhead-bluetooth-address: $*"; }
+die() { log "ERROR: $*" >&2; exit 1; }
+
+persist=/dev/disk/by-partlabel/persist
+run_root=/run/bullhead-bluetooth
+mountpoint=$run_root/persist
+
+[ "$(id -u)" = 0 ] || die "must run as root"
+[ -e "$persist" ] || die "missing $persist"
+command -v findmnt >/dev/null 2>&1 || die "findmnt is required"
+if findmnt -rn -S "$persist" >/dev/null 2>&1; then
+	die "$persist is already mounted; refusing a second read"
+fi
+[ ! -e /etc/bullhead-bluetooth/address-provisioning.disable ] || {
+	log "disabled by /etc/bullhead-bluetooth/address-provisioning.disable"
+	exit 0
+}
+
+mkdir -p "$mountpoint"
+mounted=0
+cleanup() {
+	if [ "$mounted" = 1 ]; then
+		umount "$mountpoint" || log "warning: could not unmount $mountpoint"
+	fi
+}
+trap cleanup EXIT INT TERM
+
+mount -t ext4 -o ro,noload "$persist" "$mountpoint" || die "cannot mount persist read-only"
+mounted=1
+
+set -- $(find "$mountpoint" -type f -name bdaddr.txt -print)
+[ "$#" -eq 1 ] || die "expected exactly one persist bdaddr.txt, found $#"
+address_file=$1
+raw=$(tr -d '[:space:]' < "$address_file")
+case "$raw" in
+	*=*) raw=${raw#*=} ;;
+esac
+address=$(printf '%s' "$raw" | tr '[:lower:]' '[:upper:]')
+printf '%s\n' "$address" | grep -Eq '^([0-9A-F]{2}:){5}[0-9A-F]{2}$' ||
+	die "invalid address format in $address_file"
+first=${address%%:*}
+case "$first" in
+	*[13579BDF]) die "multicast Bluetooth address in $address_file" ;;
+esac
+case "$address" in
+	00:00:00:00:00:00) die "zero Bluetooth address" ;;
+esac
+
+info=
+for _ in $(seq 1 60); do
+	info=$(btmgmt info 2>&1 || true)
+	printf '%s\n' "$info" | grep -Eq 'Controller|Unconfigured controller|public-address' && break
+	sleep 1
+done
+[ -n "$info" ] || die "Bluetooth management controller did not appear"
+
+if printf '%s\n' "$info" | grep -Eq 'missing options:.*public-address' ||
+	! printf '%s\n' "$info" | grep -Fqi "$address"; then
+	log "setting public address from read-only persist source"
+	btmgmt public-addr "$address" || die "btmgmt public-addr failed"
+else
+	log "controller already reports the persist address"
+fi
+
+info=$(btmgmt info 2>&1 || true)
+printf '%s\n' "$info" | tee "$run_root/btmgmt-info"
+printf '%s\n' "$info" | grep -Eq 'missing options:.*public-address' &&
+	die "controller still reports missing public-address"
+printf '%s\n' "$info" | grep -Fqi "$address" ||
+	die "controller address does not match the persist source"
+bluetoothctl power on >/dev/null 2>&1 || die "bluetoothctl power on failed"
+log "Bluetooth address provisioning completed"

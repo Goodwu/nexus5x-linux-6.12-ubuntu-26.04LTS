@@ -6,3 +6,6 @@ openssh-server
 wpasupplicant
 iw
 iproute2
+util-linux
+bluez
+firmware-atheros

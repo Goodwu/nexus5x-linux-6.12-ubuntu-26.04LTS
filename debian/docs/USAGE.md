@@ -42,7 +42,8 @@ architecture is `arm64`; otherwise stop. Then:
 ```sh
 apt-get update
 apt-get install --no-install-recommends \
-  systemd systemd-sysv udev dbus openssh-server wpasupplicant iw iproute2
+  systemd systemd-sysv udev dbus openssh-server wpasupplicant iw iproute2 \
+  util-linux bluez firmware-atheros
 dpkg --audit
 ```
 
@@ -65,7 +66,10 @@ set -eu
 SRC=/inputs/nexus-debian
 for rel in \
   usr/local/libexec/nexus-usb-ncm-gadget \
+  usr/local/libexec/bullhead-bluetooth-address \
   usr/lib/systemd/system/nexus-usb-ncm.service \
+  usr/lib/systemd/system/bullhead-bluetooth-address.service \
+  etc/modules-load.d/bullhead-bluetooth.conf \
   etc/systemd/network/10-usb-ncm.network \
   etc/systemd/network/20-wlan-sta.network \
   etc/wpa_supplicant/wpa_supplicant-wlp1s0.conf
@@ -76,14 +80,30 @@ do
     exit 1
   fi
 done
+link_rel=etc/systemd/system/multi-user.target.wants/bullhead-bluetooth-address.service
+test -L "$SRC/overlay/$link_rel"
+if test -e "/$link_rel" || test -L "/$link_rel"; then
+  printf 'already exists, stopping: /%s\n' "$link_rel" >&2
+  exit 1
+fi
 install -D -m 0755 "$SRC/overlay/usr/local/libexec/nexus-usb-ncm-gadget" /usr/local/libexec/nexus-usb-ncm-gadget
+install -D -m 0755 "$SRC/overlay/usr/local/libexec/bullhead-bluetooth-address" /usr/local/libexec/bullhead-bluetooth-address
 install -D -m 0644 "$SRC/overlay/usr/lib/systemd/system/nexus-usb-ncm.service" /usr/lib/systemd/system/nexus-usb-ncm.service
+install -D -m 0644 "$SRC/overlay/usr/lib/systemd/system/bullhead-bluetooth-address.service" /usr/lib/systemd/system/bullhead-bluetooth-address.service
+install -D -m 0644 "$SRC/overlay/etc/modules-load.d/bullhead-bluetooth.conf" /etc/modules-load.d/bullhead-bluetooth.conf
 install -D -m 0644 "$SRC/overlay/etc/systemd/network/10-usb-ncm.network" /etc/systemd/network/10-usb-ncm.network
 install -D -m 0644 "$SRC/overlay/etc/systemd/network/20-wlan-sta.network" /etc/systemd/network/20-wlan-sta.network
 install -D -m 0600 "$SRC/overlay/etc/wpa_supplicant/wpa_supplicant-wlp1s0.conf" /etc/wpa_supplicant/wpa_supplicant-wlp1s0.conf
+install -d -m 0755 /etc/systemd/system/multi-user.target.wants
+ln -s /usr/lib/systemd/system/bullhead-bluetooth-address.service "/$link_rel"
 ```
 
-This enables no services. The three USB NCM files match the rebuild
+The overlay enables the Bluetooth address service in the reference rootfs. The
+service reads exactly one `bdaddr.txt` from a read-only `persist` mount and
+never stores the address in the image. If the controller loses the address on
+reboot, the same address is applied again; no evidence shows repeated writes
+are harmful. Create `/etc/bullhead-bluetooth/address-provisioning.disable` and
+disable the unit to stop provisioning. The three USB NCM files match the rebuild
 documentation in the repository root ([`debian/README.md`](../README.md)):
 the gadget uses a fixed local USB MAC, `172.16.42.1/24`, and single-address
 DHCP; check for address conflicts before connecting several devices at once.
