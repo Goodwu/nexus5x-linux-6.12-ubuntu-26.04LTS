@@ -1,0 +1,67 @@
+#!/bin/sh
+# Reload ath10k_pci when the QCA6174 firmware stops answering WMI/HTT
+# commands. A wedged firmware keeps answering MSIs and never raises the
+# crash indication, so ath10k's own restart never fires and every WMI wait
+# times out with -110; wpa_supplicant then retries forever. See
+# docs/USAGE.md for the signature and the tunables.
+set -eu
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+log() { printf '%s\n' "ath10k-watchdog: $*"; }
+die() { log "ERROR: $*"; logger -t ath10k-watchdog "ERROR: $*"; exit 1; }
+
+IFACE=${IFACE:-wlp1s0}
+MODULE=${MODULE:-ath10k_pci}
+WINDOW=${WINDOW:-300}         # seconds of kernel journal to inspect
+THRESHOLD=${THRESHOLD:-3}     # ath10k -110 lines within WINDOW that trigger
+LOCKOUT=${LOCKOUT:-600}       # seconds after a reload before triggering again
+MAX_PER_HOUR=${MAX_PER_HOUR:-6}
+DRY_RUN=${DRY_RUN:-0}
+
+state_dir=/run/ath10k-watchdog
+[ "$(id -u)" = 0 ] || die "must run as root"
+[ -d "/sys/module/$MODULE" ] || { log "$MODULE not loaded; nothing to do"; exit 0; }
+mkdir -p "$state_dir"
+
+now=$(date +%s)
+count=$(journalctl -k -b 0 --no-pager -q -o cat --since "@$((now - WINDOW))" 2>/dev/null \
+	| grep -c -E "$MODULE .*-110$") || true
+[ "$count" -lt "$THRESHOLD" ] && { log "healthy: $count timeouts in ${WINDOW}s"; exit 0; }
+
+stamp=$state_dir/last-reload
+if [ -e "$stamp" ]; then
+	last=$(stat -c %Y "$stamp")
+	[ $((now - last)) -lt "$LOCKOUT" ] && {
+		log "reload $((now - last))s ago is within lockout ${LOCKOUT}s; waiting"
+		exit 0
+	}
+fi
+reloads=$state_dir/reloads
+touch "$reloads"
+recent=$(awk -v cut="$((now - 3600))" '$1 > cut' "$reloads" | wc -l)
+[ "$recent" -ge "$MAX_PER_HOUR" ] && {
+	log "$recent reloads in the last hour; giving up until the rate drops"
+	logger -t ath10k-watchdog "rate limit reached: $recent reloads/hour, $count timeouts in ${WINDOW}s"
+	exit 0
+}
+
+if [ "$DRY_RUN" = 1 ]; then
+	log "DRY_RUN: would reload $MODULE for $count timeouts in ${WINDOW}s"
+	exit 0
+fi
+
+log "firmware unresponsive: $count timeouts in ${WINDOW}s; reloading $MODULE"
+logger -t ath10k-watchdog "reloading $MODULE: $count timeouts in ${WINDOW}s"
+modprobe -r "$MODULE" || die "modprobe -r $MODULE failed"
+modprobe "$MODULE" || die "modprobe $MODULE failed"
+echo "$now" >>"$reloads"
+touch "$stamp"
+
+sleep 10
+if ! timeout 10 wpa_cli -i "$IFACE" status >/dev/null 2>&1; then
+	log "$IFACE is not managed by wpa_supplicant; restarting wpa_supplicant@$IFACE"
+	systemctl restart "wpa_supplicant@$IFACE.service" || die "wpa_supplicant@$IFACE restart failed"
+fi
+log "reload complete: $(ip -br link show "$IFACE" 2>/dev/null | tr -s ' ')"

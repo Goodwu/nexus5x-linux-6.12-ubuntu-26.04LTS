@@ -67,8 +67,11 @@ SRC=/inputs/nexus-debian
 for rel in \
   usr/local/libexec/nexus-usb-ncm-gadget \
   usr/local/libexec/bullhead-bluetooth-address \
+  usr/local/libexec/ath10k-watchdog \
   usr/lib/systemd/system/nexus-usb-ncm.service \
   usr/lib/systemd/system/bullhead-bluetooth-address.service \
+  usr/lib/systemd/system/ath10k-watchdog.service \
+  usr/lib/systemd/system/ath10k-watchdog.timer \
   etc/modules-load.d/bullhead-bluetooth.conf \
   etc/systemd/network/10-usb-ncm.network \
   etc/systemd/network/20-wlan-sta.network \
@@ -86,16 +89,26 @@ if test -e "/$link_rel" || test -L "/$link_rel"; then
   printf 'already exists, stopping: /%s\n' "$link_rel" >&2
   exit 1
 fi
+timer_rel=etc/systemd/system/timers.target.wants/ath10k-watchdog.timer
+if test -e "/$timer_rel" || test -L "/$timer_rel"; then
+  printf 'already exists, stopping: /%s\n' "$timer_rel" >&2
+  exit 1
+fi
 install -D -m 0755 "$SRC/overlay/usr/local/libexec/nexus-usb-ncm-gadget" /usr/local/libexec/nexus-usb-ncm-gadget
 install -D -m 0755 "$SRC/overlay/usr/local/libexec/bullhead-bluetooth-address" /usr/local/libexec/bullhead-bluetooth-address
+install -D -m 0755 "$SRC/overlay/usr/local/libexec/ath10k-watchdog" /usr/local/libexec/ath10k-watchdog
 install -D -m 0644 "$SRC/overlay/usr/lib/systemd/system/nexus-usb-ncm.service" /usr/lib/systemd/system/nexus-usb-ncm.service
 install -D -m 0644 "$SRC/overlay/usr/lib/systemd/system/bullhead-bluetooth-address.service" /usr/lib/systemd/system/bullhead-bluetooth-address.service
+install -D -m 0644 "$SRC/overlay/usr/lib/systemd/system/ath10k-watchdog.service" /usr/lib/systemd/system/ath10k-watchdog.service
+install -D -m 0644 "$SRC/overlay/usr/lib/systemd/system/ath10k-watchdog.timer" /usr/lib/systemd/system/ath10k-watchdog.timer
 install -D -m 0644 "$SRC/overlay/etc/modules-load.d/bullhead-bluetooth.conf" /etc/modules-load.d/bullhead-bluetooth.conf
 install -D -m 0644 "$SRC/overlay/etc/systemd/network/10-usb-ncm.network" /etc/systemd/network/10-usb-ncm.network
 install -D -m 0644 "$SRC/overlay/etc/systemd/network/20-wlan-sta.network" /etc/systemd/network/20-wlan-sta.network
 install -D -m 0600 "$SRC/overlay/etc/wpa_supplicant/wpa_supplicant-wlp1s0.conf" /etc/wpa_supplicant/wpa_supplicant-wlp1s0.conf
 install -d -m 0755 /etc/systemd/system/multi-user.target.wants
 ln -s /usr/lib/systemd/system/bullhead-bluetooth-address.service "/$link_rel"
+install -d -m 0755 /etc/systemd/system/timers.target.wants
+ln -s /usr/lib/systemd/system/ath10k-watchdog.timer "/$timer_rel"
 ```
 
 The overlay enables the Bluetooth address service in the reference rootfs. The
@@ -107,6 +120,20 @@ disable the unit to stop provisioning. The three USB NCM files match the rebuild
 documentation in the repository root ([`debian/README.md`](../README.md)):
 the gadget uses a fixed local USB MAC, `172.16.42.1/24`, and single-address
 DHCP; check for address conflicts before connecting several devices at once.
+
+The ath10k watchdog works around a firmware wedge observed on the Bullhead
+QCA6174 (`WLAN.RM.4.4.1-00309`): the target stops answering WMI/HTT commands,
+keeps delivering MSIs and never raises the crash indication, so every ath10k
+wait times out with `-110` and the driver's own restart never fires. A timer
+runs `/usr/local/libexec/ath10k-watchdog` every minute; three or more
+`ath10k_pci … -110` lines in the last five minutes of the current boot's
+kernel journal trigger `modprobe -r ath10k_pci && modprobe ath10k_pci`, which
+re-initialises the firmware. A reload is followed by a ten-minute lockout and
+at most six reloads per hour, and the unit is skipped while `ath10k_pci` is
+not loaded. The thresholds can be overridden through `WINDOW`, `THRESHOLD`,
+`LOCKOUT` and `MAX_PER_HOUR`; `DRY_RUN=1` only reports. The watchdog only
+resets the firmware; it does not address why it wedges, and a reload briefly
+drops the Wi-Fi link.
 
 ## Enabling and user credentials
 

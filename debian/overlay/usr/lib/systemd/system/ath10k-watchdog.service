@@ -1,0 +1,10 @@
+[Unit]
+Description=Recover ath10k when the Wi-Fi firmware stops answering
+Documentation=https://github.com/Goodwu/nexus5x-linux-6.12-ubuntu-26.04LTS/blob/main/debian/docs/USAGE.md
+After=network.target
+ConditionPathExists=/sys/module/ath10k_pci
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/ath10k-watchdog
+TimeoutStartSec=120
