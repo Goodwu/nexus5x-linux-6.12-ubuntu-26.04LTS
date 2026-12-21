@@ -83,6 +83,13 @@ Content: four read-only drivers plus their DT nodes —
   `msm8992-lg-bullhead.dtsi`, and removal of QUP6 `dmas`/`dma-names` in the
   Bullhead `&blsp1_i2c6` overlay so that bus uses the i2c-qup FIFO (PIO)
   fallback, like the existing BLSP2 QUP5 bus used by FUSB301.
+  The SID2 VADC EOC `interrupts` cell is `IRQ_TYPE_EDGE_RISING`, the
+  upstream convention for every SPMI VADC node: the driver's ISR only
+  signals a completion and depends on the edge-flow ack to clear the
+  latched status. First deployed as `IRQ_TYPE_LEVEL_LOW` (2026-12-20/21),
+  the latched EOC bit was never cleared and the IRQ re-fired at ~25k/s on
+  CPU0 (a full core in hardirq), causing 150-400 ms RTT and packet loss on
+  usb0 and wlp1s0; corrected 2026-12-22.
 
 Status: the corrected DT series passed clean `git am`, rev-10/rev-101 DTC and
 static compatible/QUP6 checks. A separate old `-learn` RAM-image evidence
