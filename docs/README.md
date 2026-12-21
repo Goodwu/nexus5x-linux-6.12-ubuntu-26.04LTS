@@ -13,7 +13,7 @@ evidence levels — a compile success is never a device result.
 | [bluetooth.md](bluetooth.md) | QCA6174 BT over UART: DTS/config, field validation, and Debian userspace integration for modules, BlueZ, firmware, and per-device address provisioning. |
 | [wifi-board-data.md](wifi-board-data.md) | Wi‑Fi board-data findings (factory `bdwlan30.bin` required on this device) and the never-run-on-device `wlan-board-guard.sh` reference script. |
 | [charging.md](charging.md) | Four read-only charging drivers plus one DT patch, three measured boots, corrected BCL/SMB1358 binding, DTB synthesis details, and uncalibrated boundaries. |
-| [rtc.md](rtc.md) | RTC v7 four-patch series: PID-1-triggered wall-clock restore, flashed to p37 and acceptance-tested on device. |
+| [rtc.md](rtc.md) | RTC v7 four-patch series: PID-1-triggered wall-clock restore via the initramfs `rtcstage` helper (in this fork since 2026-12-21), the kernel's 11-minute NTP→RTC commits, flashed to p37 and acceptance-tested on device. |
 
 ## Reference material
 

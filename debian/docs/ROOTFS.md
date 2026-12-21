@@ -1,7 +1,11 @@
 # Debian rootfs: wireless firmware and per-device data
 
-Status: Compiled only for the dpkg mechanics (verified on an isolated ARM64
-copy); the resulting rootfs was never booted on the phone.
+Status: The dpkg mechanics were verified on an isolated ARM64 copy. The
+same packages and per-device data rules were then applied by hand to the
+reference phone's existing Debian root (firmware-atheros, bluez, the
+device's own Wi‑Fi board file and Bluetooth address), where Wi‑Fi and
+Bluetooth work. A rootfs built from scratch with this recipe has never been
+booted end to end.
 
 This document consolidates two records from the radio reproduction work:
 the manual Wi‑Fi firmware steps inside an isolated Debian root, and the

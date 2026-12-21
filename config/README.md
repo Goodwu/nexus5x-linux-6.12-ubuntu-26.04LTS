@@ -9,16 +9,34 @@
 and never collides with any release already present on a phone under
 `/lib/modules/`.
 
-## Status: compiled, not booted
+## Status: built and booted (2026-12-21)
 
-This configuration was built once in full on 2026-12-20 (Image.gz and all
-modules, `rc=0`, 422 `.ko`), with every patch in `patches/` applied and the
-`dts/` files in place. `scripts/fetch-sources.sh` pins and verifies the
-kernel.org `linux-6.12.112.tar.xz` source (`164dc9d1…`). **No image built from it has been started on a
-device.** The device-tested kernels are earlier combinations (see
-[`patches/README.local.md`](../patches/README.local.md) and the `docs/`
-pages); this configuration is their union plus the items below, and the
-union itself is unverified on hardware.
+This configuration was built in full on 2026-12-20 (Image.gz and all
+modules, `rc=0`, 422 `.ko`) and rebuilt on 2026-12-21 with patches
+`0001`–`0039` applied and the `dts/` files in place (423 `.ko`, Image.gz
+`7593f416…`, release `6.12.112-base-g307e1c475979`). `scripts/fetch-sources.sh`
+pins and verifies the kernel.org `linux-6.12.112.tar.xz` source
+(`164dc9d1…`). The 2026-12-21 build was RAM-booted and then flashed to the
+reference device inside the 32 MiB LK2nd package; observed on the phone:
+USB NCM/SSH, Wi‑Fi (ath10k, DHCP), the Bluetooth controller powering on with
+the per-device address service and discovering devices, the read-only
+charging modules loading, and the battery-full LED trigger. Not verified on
+hardware with this build: suspend/resume, long-term stability, the ASIX USB
+NIC path, nftables rules beyond the service starting, and the keyboard
+path with the built-in `UHID`.
+
+### Device-specific value: the RTC persist UUID
+
+`CONFIG_RTC_BULLHEAD_PERSIST_FS_UUID` is the ext4 UUID of the reference
+device's `userdata` filesystem (`57f8f4bc-abf4-655f-bf67-946fc0f9f25b`).
+On a device whose userdata has a different UUID the RTC backend refuses to
+load (fail-closed): no boot-time restore and no 11-minute NTP→RTC commits
+happen there, and the rest of the system is unaffected. To use it on another
+device, read that device's UUID (`tune2fs -l /dev/mmcblk1p45 | grep UUID`)
+and set the option before building. A changed configuration is a new
+baseline: `build-kernel.sh` refuses `olddefconfig` drift, the SHA in the
+table above and the provenance files record the configuration that was
+built, and the initramfs/boot image scripts compare against it.
 
 ## What it is made of
 

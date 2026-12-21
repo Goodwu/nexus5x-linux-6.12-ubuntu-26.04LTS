@@ -4,6 +4,34 @@ Status: Tested on device — the v7 kernel was flashed to the device's boot
 partition (p37) and passed its acceptance boots. Long-term and power-loss
 behavior unverified.
 
+Fork note (2026-12-21): the kernel side (patches 0026–0029) has been in this
+fork from the start, but the initramfs side (`rtcstage`, see below) was not,
+so every boot image built from this fork before that date restored the wall
+clock from systemd's `/var/lib/systemd/timesync/clock` instead of the
+persisted record (observed on the 2026-12-21 boot: about 10 minutes behind
+until NTP). `debian/initramfs/init` now carries the v7 staging branch and
+`debian/initramfs/rtcstage.c` is built by `scripts/build-initramfs.sh`. The
+resulting Linux boot image (`boot-rev-10.img`, SHA-256 `abf4b4fd…`) was
+packed into the 3-second LK package and flashed to the reference device on
+2026-12-21 (`fastboot flash boot`, 32 MiB package SHA-256 `885775be…`,
+read-back matched): `dmesg` shows `hctosys: wall clock advanced from
+persisted RTC` at 4.46 s, PID 1's first journal entry at 7.0 s is within
+3 ms of the NTP-corrected clock, systemd did not set the clock itself, and
+NTP only contacted its server at 112 s. The PMIC counter kept counting
+across the reboot and the bootloader (6428 raw ticks for 6428 s), and the
+11-minute NTP→RTC commits continued after the first sync.
+
+Write side while running: `config/baseline.config` sets
+`CONFIG_RTC_SYSTOHC=y` with `RTC_SYSTOHC_DEVICE="rtc0"`, so once NTP is
+synced the kernel's 11-minute mode (`sync_hw_clock()` in `kernel/time/ntp.c`)
+calls the RTC set-time path about every 11 minutes. On this driver that
+commits a new `raw_anchor`/`offset` record — one `trusted.*` xattr replace
+plus a directory fsync on the verified root — and never writes the PMIC.
+Observed on the reference device on 2026-12-21: commits at 20:56:22,
+21:07:21 and 21:18:22 (659 s and 661 s apart), each re-anchoring the PMIC
+counter, which drifted by at most 1 s per interval. systemd-timesyncd itself
+never writes the RTC; there is no userspace `hwclock` writer in the overlay.
+
 ## The v7 four-patch series
 
 The v7 source is packaged as four patches against Linux baseline
@@ -67,9 +95,20 @@ writes, not a hard latency bound), then `exec`s `/sbin/init` — or prints
 FATAL and pauses forever if exec fails (PID 1 must not exit). The v7
 `/init` change over v6 is exactly the staging branch (explicit busybox
 `cp`/`chmod` paths, both must succeed), falling back to the old behavior
-on failure. The deployed ramdisk (SHA-256 `62133dae…`, 1,457,817 B) has 24
-cpio entries: `/init`, busybox and its links, `rtcstage`, device nodes,
-and empty directories — no modules, no firmware.
+on failure.
+
+In this fork the increment is `debian/initramfs/init` (byte-identical to the
+device-verified `init.v7`, SHA-256 `4f771a48…`) and
+`debian/initramfs/rtcstage.c` (SHA-256 `ef4e5459…`, the same source as the
+deployed v7 ramdisk), compiled by `scripts/build-initramfs.sh` with
+`aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror` into
+`/bin/rtcstage`; its binary hash is recorded as `rtcstage_sha256` in
+`out/INITRAMFS-PROVENANCE`. The fork ramdisk additionally carries the
+kernel modules and firmware, so it is larger than the research ramdisk.
+
+The deployed v7 research ramdisk (SHA-256 `62133dae…`, 1,457,817 B) had 24
+cpio entries: `/init`, busybox and its links, `rtcstage` (binary SHA-256
+`56664c81…`), device nodes, and empty directories — no modules, no firmware.
 
 ## Deployment and acceptance on the device
 
@@ -97,6 +136,10 @@ and empty directories — no modules, no firmware.
 - The post-first-calibration read window (ordinary reads can briefly return
   `-ENODATA` before the asynchronous reload completes) was not reproduced
   on the device.
-- The series documents but does not re-run: kernel build, image packing,
-  or the flashing itself; those descriptions follow the archived W7
-  records.
+- The v7 research image's kernel build and acceptance boots are documented
+  from the archived W7 records, not re-run here. The fork image with
+  `rtcstage` (above) was built with `scripts/build-initramfs.sh` and
+  `scripts/build-bootimg.sh`, packed with `scripts/pack-lk32m.py` and
+  flashed once on 2026-12-21; one boot was observed. A second boot with the
+  network down (to show the restore alone brings the clock up) and the
+  long-term behaviour across many boots were not repeated on the fork image.

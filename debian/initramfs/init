@@ -48,8 +48,16 @@ mount --bind /mnt/userdata/linux /newroot || stop "binding userdata /linux faile
 [ -x /newroot/sbin/init ] || stop "userdata /linux/sbin/init is missing or not executable"
 for d in dev proc sys run; do [ -d "/newroot/$d" ] || stop "userdata /linux/$d mountpoint is missing"; done
 mount -t tmpfs -o nosuid,nodev,mode=755 tmpfs /run || stop "initramfs /run tmpfs mount failed"
+stage_ok=0
+if [ -f /bin/rtcstage ]; then
+    /bin/busybox cp /bin/rtcstage /run/rtcstage && /bin/busybox chmod 0755 /run/rtcstage && stage_ok=1
+    [ "$stage_ok" = 1 ] || say "rtcstage staging failed; falling back to /sbin/init"
+fi
 umount /mnt/userdata || stop "cannot unmount temporary outer userdata mount"
 for d in dev proc sys run; do mount --move "/$d" "/newroot/$d" || stop "cannot preserve /$d across switch_root"; done
 say "Verified unique PARTLABEL=userdata; mounted read-write. Other userdata paths are hidden from this root, but ext4 metadata and journal are shared. Switching to /linux."
+if [ "$stage_ok" = 1 ] && [ -x /newroot/run/rtcstage ]; then
+    exec switch_root -c /dev/console /newroot /run/rtcstage
+fi
 exec switch_root -c /dev/console /newroot /sbin/init
 stop "switch_root returned unexpectedly"

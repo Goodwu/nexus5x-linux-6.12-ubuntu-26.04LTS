@@ -14,11 +14,13 @@ powered hci0, and discovered nearby devices.
   model** for the `hci_qca` clock API only; it does not prove a physical
   clock on GPIO18. GPIO9 is the shared Wi‑Fi/BT power rail, not a
   Bluetooth-independent switch.
-- Kernel config: the current offline baseline in
+- Kernel config: the current baseline in
   [`config/baseline.config`](../config/baseline.config) has `CONFIG_BT_LE=y`,
   `CONFIG_BT_LE_L2CAP_ECRED=y`, `CONFIG_UHID=y`, `CONFIG_MODVERSIONS=n` and
   `CONFIG_LOCALVERSION="-base"` (SHA-256
-  `24a512254678f747670229ba2a4a9a5526d804fc369052f617ec916966e77273`). The
+  `948a3139fcab3ddb5ceffbe066336b374de87aa3abae464cc182d3d7e14c0c3c`; it
+  superseded the 2026-12-20 offline candidate `24a51225…`, see
+  [`config/README.md`](../config/README.md)). The
   Bluetooth field candidate described below was an earlier `-bt` configuration;
   its separate reference patches are provenance material, not files to apply
   on top of this fork. The current DTS and config are already integrated in
@@ -108,8 +110,12 @@ provisioning because BlueZ may complete controller hotplug asynchronously.
   service resolved). The field candidate lacked `CONFIG_UHID`, so an
   out-of-tree `uhid.ko` built from that earlier candidate was temporarily
   loaded; input nodes appeared and the owner confirmed keyboard typing
-  works. The current combined baseline enables `CONFIG_UHID=y`, but that
-  combined configuration has not been booted or tested on the device.
+  works. The current combined baseline enables `CONFIG_UHID=y`. That
+  baseline (release `6.12.112-base-g307e1c475979`) was booted on the device
+  on 2026-12-21: with the per-device address service installed, the QCA
+  firmware set up, `hci0` came up `UP RUNNING`, BlueZ reported `Powered: yes`
+  and discovery saw nearby devices. The keyboard path with the built-in
+  `UHID` was not re-tested on that build.
 
 ## Not verified
 

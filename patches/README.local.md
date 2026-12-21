@@ -52,11 +52,17 @@ CHECK-level style notices; the source was not modified to satisfy the
 checker. Requires configuration: `CONFIG_RTC_DRV_PM8XXX=y`,
 `CONFIG_RTC_DRV_PM8XXX_BULLHEAD_PERSIST=y`,
 `CONFIG_RTC_BULLHEAD_PERSIST_FS_UUID` set to the verified ext4 UUID of the
-device root (the historical value is not a default), and
-`CONFIG_RTC_HCTOSYS`/`CONFIG_RTC_SYSTOHC`/`CONFIG_RTC_INTF_DEV_UIE_EMUL`
-left disabled. The PID-1 trigger requires the matching initramfs `rtcstage`
-helper, which is **not** part of this repository or its initramfs script;
-without it, no automatic boot-time clock setting happens.
+device root (`config/baseline.config` ships the reference device's value;
+see `config/README.md` before building for another device).
+`CONFIG_RTC_HCTOSYS` and `CONFIG_RTC_INTF_DEV_UIE_EMUL` are disabled;
+`CONFIG_RTC_SYSTOHC=y` with `RTC_SYSTOHC_DEVICE="rtc0"` is **enabled**: once
+NTP is synced, the kernel's 11-minute mode calls the RTC set-time path, which
+commits a new offset record (xattr + fsync on the verified root) about every
+11 minutes and never writes the PMIC. The PID-1 trigger is the initramfs
+`rtcstage` helper in `debian/initramfs/rtcstage.c`, staged by
+`debian/initramfs/init` and built by `scripts/build-initramfs.sh` (added
+2026-12-21); boot images built from this fork before that date had no
+automatic boot-time clock setting.
 
 ## 0030–0034: read-only charging/battery instrumentation
 

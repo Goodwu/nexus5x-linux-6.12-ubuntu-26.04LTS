@@ -8,18 +8,23 @@ reproducible image builder or an end-to-end boot recipe.
 
 The recorded live setup reached Debian with systemd as PID 1 and `/` on
 `/dev/mmcblk1p45[/linux]`, ext4 mounted read-write. The initramfs source in
-[`initramfs/init`](initramfs/init) is byte-for-byte the extracted init from
-ramdisk SHA-256
-`19606c641da812ec70543ce113a72a82afdc3625f99b6a757c455de836db5b52`;
-the extracted init SHA-256 is
-`ec9a2c4ddd2bf752ed326706b6e202fbf956210f15c3a5d5bc0c4e5e1314cf9b`.
+[`initramfs/init`](initramfs/init) is the extracted init from ramdisk SHA-256
+`19606c641da812ec70543ce113a72a82afdc3625f99b6a757c455de836db5b52`
+(extracted init SHA-256
+`ec9a2c4ddd2bf752ed326706b6e202fbf956210f15c3a5d5bc0c4e5e1314cf9b`) plus the
+device-verified v7 staging branch that runs [`initramfs/rtcstage.c`](initramfs/rtcstage.c)
+as PID 1 after `switch_root` (SHA-256 `4f771a48…`; see `docs/rtc.md`). The
+staging branch falls back to `/sbin/init` if `rtcstage` is absent or cannot be
+staged.
 The local verification record says this ramdisk is identical to the one in
 the a3 rescue image. The archive records successful a3 rescue boots into the
 current Debian root, but does not independently prove every initramfs branch
-or a fully cold, power-removed start. Treat the source as verified against
-the recorded rescue-image artifact; the normal handoff branch described
-below was not separately exercised on the phone, and the complete
-construction and cold-boot path remain unverified.
+or a fully cold, power-removed start. The normal handoff branch of this
+`init` (unique `PARTNAME=userdata`, bind `/linux`, `switch_root`) has been
+exercised on the phone since 2026-12-20: the 2026-12-21 baseline image built
+from this directory was RAM-booted and flashed, reaching Debian with USB
+NCM/SSH, Wi‑Fi and Bluetooth. The `stop` branches and a fully cold,
+power-removed start remain unverified.
 
 The NCM network values below reflect the corrected live configuration:
 the gadget function is linked by an absolute configfs path, and networkd
@@ -110,8 +115,8 @@ directory:
 - [`overlay/`](overlay/) — the USB NCM, network, and credential-free
   wpa_supplicant reference files plus the Bluetooth modules-load file, default
   address service, and its helper; see
-  [`packages/base-packages.list`](packages/base-packages.list) for `bluez` and
-  `firmware-atheros`.
+  [`packages/base-packages.list`](packages/base-packages.list) for `bluez`,
+  `firmware-atheros` and `nftables`.
   This is a **public rebuild reference configuration, not a byte-for-byte
   backup** of the files that existed on the phone; package versions and
   credentials are not locked. How to install them in an isolated

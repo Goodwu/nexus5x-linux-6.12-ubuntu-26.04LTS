@@ -39,6 +39,10 @@ done
 aarch64-linux-gnu-gcc -static -Os -s -o "$STAGE/sbin/reboot-to" "$TOP/tools/reboot-to/reboot-to.c"
 # touchtest [seconds]: paint what the touchscreen reports
 aarch64-linux-gnu-gcc -static -Os -s -o "$STAGE/usr/bin/touchtest" "$TOP/tools/touchtest/touchtest.c"
+# rtcstage: runs as PID 1 between switch_root and /sbin/init to trigger the
+# Bullhead RTC restore from the persisted record (docs/rtc.md). Static, with the
+# flags of the device-verified v7 build; init stages it into /run/rtcstage.
+aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror -o "$STAGE/bin/rtcstage" "$TOP/debian/initramfs/rtcstage.c"
 # Wi-Fi: the modules from build-kernel.sh and the QCA6174 firmware. The
 # board data (calibration) is the phone's own, copied at boot from its vendor
 # partition (rootfs/usr/share/learn/wlan-board.sh), so no image carries it.
@@ -69,6 +73,7 @@ LIST=$TOP/out/initramfs.list
 RAMDISK_SHA=$(sha256sum "$TOP/out/initramfs.cpio.gz" | awk '{print $1}')
 MODULES_DEP_SHA=$(sha256sum "$MODROOT/$KVER/modules.dep" | awk '{print $1}')
 INIT_SHA=$(sha256sum "$TOP/debian/initramfs/init" | awk '{print $1}')
+RTCSTAGE_SHA=$(sha256sum "$STAGE/bin/rtcstage" | awk '{print $1}')
 BUSYBOX_SHA=$(sha256sum "$TOP/out/busybox/busybox" | awk '{print $1}')
 {
 	echo "source_commit=$PROV_SOURCE"
@@ -77,6 +82,7 @@ BUSYBOX_SHA=$(sha256sum "$TOP/out/busybox/busybox" | awk '{print $1}')
 	echo "image_gz_sha256=$IMAGE_SHA"
 	echo "modules_dep_sha256=$MODULES_DEP_SHA"
 	echo "init_sha256=$INIT_SHA"
+	echo "rtcstage_sha256=$RTCSTAGE_SHA"
 	echo "busybox_sha256=$BUSYBOX_SHA"
 	echo "ramdisk_sha256=$RAMDISK_SHA"
 } > "$TOP/out/INITRAMFS-PROVENANCE"

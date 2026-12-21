@@ -1,14 +1,17 @@
 # Debian 13 base system reference configuration
 
 Status: Tested on device — limited (see "Validation boundary"). The static
-files and enable links below were verified on an isolated Debian ARM64 copy,
-not on a phone.
+files and enable links below were verified on an isolated Debian ARM64 copy.
+On the reference phone the Debian root predates this overlay: the NCM,
+network and wpa_supplicant files there were set up by hand, and the install
+block below refuses to overwrite existing files, so only the later additions
+(Bluetooth address service, `modules-load.d`, the FG `modprobe.d` file and
+the ath10k watchdog) were installed from this overlay on 2026-12-21.
 
 This directory provides the Debian trixie arm64 base package list and the
 USB NCM / Wi‑Fi STA reference configurations. They are a public rebuild
 reference, **not** a byte-for-byte backup of the final files that lived on
-the phone, and this overlay has not been deployed on the phone by this
-workstream. Perform the steps below in a throwaway isolated environment.
+the phone. Perform the steps below in a throwaway isolated environment.
 
 ## Preparation
 

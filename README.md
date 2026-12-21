@@ -5,7 +5,7 @@ This repository is a Debian 13 Trixie ARM64 project for the LG Nexus 5X (bullhea
 The fork inherits the upstream Linux **6.12.112** kernel work and its device support materials. Debian runs headless, with its ext4 root filesystem at `/linux` on the phone's userdata partition, mounted read/write. Android and Debian therefore share userdata storage. This is an experimental device project; the Debian root filesystem build and installation on the phone do not yet have a complete, reproducible procedure. Do not treat the inherited Ubuntu scripts as a Debian one-click build.
 
 - [Debian setup and current instructions](debian/README.md)
-- [Local patches 0026–0038 and their status](patches/README.local.md)
+- [Local patches 0026–0039 and their status](patches/README.local.md)
 - [Baseline kernel configuration and module set](config/README.md)
 - [Upstream README (Ubuntu 26.04 experiment)](docs/upstream-README.md)
 
@@ -22,7 +22,7 @@ rests on):
   served it a DHCP lease, and answered pings; it came back after a reboot.
   This is LAN connectivity only.
 
-WAN routing, NAT, and reliable power behavior have not been verified. The RPM/SMD timeout issue is still unresolved: when RPM does not respond during boot, RPM-backed regulators are unavailable and hardware such as the panel or CPU frequency scaling may not initialize correctly. Do not infer that Debian integration has fixed this inherited issue.
+WAN routing, NAT, and reliable power behavior have not been verified. The inherited RPM/SMD timeout (when RPM does not respond during boot, RPM-backed regulators are unavailable and hardware such as the panel or CPU frequency scaling may not initialize correctly) is mitigated by this fork's patch 0038, which requests RPM clock scaling before the handover; the device owner accepted it after 30 directed RAM reboots (see [docs/rpm-scaling-before-handover.md](docs/rpm-scaling-before-handover.md)). That is not a randomized comparison or a long-term fix; do not infer that Debian integration has solved the inherited issue.
 
 Also on 2026-12-17, USB behavior was exercised over 20 soft-reboot trials in each of the LK and Linux paths. Those trials do not resolve the USB VBUS and host-mode lifecycle problem; its behavior across device/host transitions remains unresolved. These observations are limited to the tested device and conditions.
 
@@ -52,9 +52,11 @@ config, release, Image.gz, modules.dep, or firmware manifest. It keeps the
 trim charging/RTC, USB NCM and ath10k support, and adds the Bluetooth LE/UHID,
 ASIX USB NIC, three read-only charging modules, and minimal nftables modules
 needed by the later work. The 2026-12-20 offline build produced Image.gz and
-422 modules with exit code 0. The earlier compiled image was not a valid
-end-to-end combined boot artifact because it reused a historical experimental
-ramdisk; future builds must use `build-baseline.sh`.
+422 modules with exit code 0; the 2026-12-21 rebuild (patches 0001–0039,
+423 modules) was RAM-booted and then flashed to the reference device. An
+earlier compiled image had reused a historical experimental ramdisk; builds
+must use `build-baseline.sh`, whose provenance checks refuse to mix a
+kernel, modules, initramfs or firmware that do not match the recorded ones.
 
 To additionally assemble 32 MiB LK2nd boot-partition candidates, pass an
 explicit sealed LK/Android outer image:
@@ -75,6 +77,6 @@ Important inherited hardware limitations remain:
 - The two Cortex-A57 cores join late and run without Spectre-v2 mitigation and A57 errata workarounds; erratum 832075 can rarely hang a core.
 - There is no IOMMU support for the GPU. The GPU uses a contiguous memory carveout, and a process allowed to submit GPU work can access all system RAM.
 - The RPM/SMD timeout can leave RPM-backed regulators unavailable at boot, as described above.
-- Bluetooth, modem, audio, camera, sensors, battery/charging, and RTC support are not established by the inherited upstream work; RTC, USB instrumentation, read-only charging drivers and an experimental RPM clock change are carried by this fork's patch series `patches/0026`–`0038` with their own test records (see [patches/README.local.md](patches/README.local.md)). Bluetooth DTS support lives in the `dts/` directory.
+- Bluetooth, modem, audio, camera, sensors, battery/charging, and RTC support are not established by the inherited upstream work; RTC, USB instrumentation, read-only charging drivers, the charging LED trigger and an experimental RPM clock change are carried by this fork's patch series `patches/0026`–`0039` with their own test records (see [patches/README.local.md](patches/README.local.md)). Bluetooth DTS support lives in the `dts/` directory.
 
 The project remains experimental. The status above distinguishes device observations from inherited source and documented design; untested behavior should not be treated as working.
