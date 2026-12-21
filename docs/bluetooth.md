@@ -49,6 +49,21 @@ The public overlay now carries the repeatable parts of the field setup:
   `public-address` is no longer missing, and runs `bluetoothctl power on`.
   Its noninteractive `btmgmt` calls receive an empty pipe because BlueZ 5.82
   can block when stdin is `/dev/null`.
+- [`debian/overlay/usr/local/libexec/bullhead-charging-led`](../debian/overlay/usr/local/libexec/bullhead-charging-led)
+  applies the Android `BatteryService` battery-light policy to the red and
+  green LPG channels. It uses the existing read-only `pmi8994-fg` capacity
+  provider: below 15% it shows solid red while charging and flashes red while
+  unplugged; charging between 15% and 89% drives red and green together for
+  yellow; `FULL` or 90% and above drives green; all other states are off.
+  The service owns these two channels and clears them on exit.
+
+The policy script was exercised with synthetic sysfs inputs at SOC 14, 15, 89,
+and 90 for `Charging`, plus `Full` and low `Discharging` cases. On the current
+phone, loading `pmi8994_fg_psy` exposed `pmi8994-fg/capacity`; with SOC 62 and
+`battery/status=Not charging`, the service reported active, selected `none` on
+both LED triggers, and held both brightness values at zero. Directly setting
+both brightness values to 255 was accepted by the two LPG channels; optical
+observation of the mixed color remains a separate physical check.
 
 The reference rootfs setup enables the address service after installing the
 overlay:

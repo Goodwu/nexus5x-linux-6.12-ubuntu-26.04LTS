@@ -25,7 +25,7 @@ done
 for f in regulatory.db regulatory.db.p7s; do
 	[ -f linux-firmware/$f ] || curl -fL -o linux-firmware/$f "$RD/$f?h=master-2024-10-07"
 done
-sha256sum -c <<'SUMS'
+cat <<'SUMS' | sha256sum -c -
 04d3bad5efa3f9fbe3ba53fd3e25fa9b0585ed227eea8111303b4e08861f979d  linux-firmware/firmware-6.bin
 8ce5c6ea0542bf4aac31fc3ae16a39792ad22d0eae4543063fac56fb3380f021  linux-firmware/notice_ath10k_firmware-6.txt
 92eec693a0a9ec460be6bb3ff9e22b259b2f906eddd2984dd90654b5ecfa0f18  linux-firmware/regulatory.db

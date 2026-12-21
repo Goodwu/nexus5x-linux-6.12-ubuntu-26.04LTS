@@ -67,7 +67,6 @@
 				color = <LED_COLOR_ID_GREEN>;
 				function = LED_FUNCTION_INDICATOR;
 				default-state = "off";
-				linux,default-trigger = "battery-full";
 			};
 
 			led@3 {
@@ -75,7 +74,6 @@
 				color = <LED_COLOR_ID_RED>;
 				function = LED_FUNCTION_INDICATOR;
 				default-state = "off";
-				linux,default-trigger = "battery-charging";
 			};
 		};
 	};

@@ -1,0 +1,14 @@
+[Unit]
+Description=Android-compatible Bullhead charging LED policy
+After=systemd-modules-load.service local-fs.target
+Wants=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/bullhead-charging-led
+ExecStopPost=-/bin/sh -c 'printf 0 > /sys/class/leds/red:indicator/brightness; printf 0 > /sys/class/leds/green:indicator/brightness'
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

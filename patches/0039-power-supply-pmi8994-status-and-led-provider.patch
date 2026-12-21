@@ -10,10 +10,10 @@ diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
 --- a/drivers/power/supply/Kconfig
 +++ b/drivers/power/supply/Kconfig
 @@ -1007,5 +1007,13 @@
-	  Say Y here to enable the Qualcomm PMIC Charger driver. This
-	  adds support for the SMB2 switch mode battery charger found
-	  in PMI8998 and related PMICs.
-
+ 	  Say Y here to enable the Qualcomm PMIC Charger driver. This
+ 	  adds support for the SMB2 switch mode battery charger found
+ 	  in PMI8998 and related PMICs.
+ 
 +config CHARGER_PMI8994_STATUS
 +	tristate "Experimental PMI8994 read-only charger status"
 +	depends on MFD_SPMI_PMIC && OF && POWER_SUPPLY && REGMAP
