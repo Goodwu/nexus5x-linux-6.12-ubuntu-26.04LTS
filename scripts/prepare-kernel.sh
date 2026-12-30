@@ -35,13 +35,24 @@ cp "$TOP"/dts/*.dts* "$TREE/arch/arm64/boot/dts/qcom/"
 "${GIT[@]}" add -A
 env GIT_AUTHOR_DATE="2026-01-01T00:00:00Z" GIT_COMMITTER_DATE="2026-01-01T00:00:00Z" \
 	"${GIT[@]}" commit -q -m "bullhead dts"
-# Apply patches in numeric order. Patches 0035-0037 are plain diff files
-# without mail headers; `git am` cannot detect that format, so any
-# header-less patch is wrapped in a minimal mbox first. The patch bytes in
-# patches/ stay verbatim; only the generated commit identity is synthetic.
+# Apply formal patches in numeric order, then any local uncommitted
+# diagnostic patches under patches/diag/ (independently numbered starting
+# at 0001). Patches 0035-0037 are plain diff files without mail headers;
+# `git am` cannot detect that format, so any header-less patch is wrapped
+# in a minimal mbox first. The patch bytes stay verbatim; only the
+# generated commit identity is synthetic.
 AMD=$(mktemp -d)
 trap 'rm -rf "$AMD"' EXIT
+PATCH_LIST=()
 for p in "$TOP"/patches/*.patch; do
+	[ -e "$p" ] || continue
+	PATCH_LIST+=("$p")
+done
+for p in "$TOP"/patches/diag/*.patch; do
+	[ -e "$p" ] || continue
+	PATCH_LIST+=("$p")
+done
+for p in "${PATCH_LIST[@]}"; do
 	case "$(head -n 1 "$p")" in
 	"From "*)
 		mbox=$p

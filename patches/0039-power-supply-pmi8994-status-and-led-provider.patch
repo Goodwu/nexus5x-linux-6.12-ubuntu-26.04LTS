@@ -37,7 +37,7 @@ diff --git a/drivers/power/supply/pmi8994_charger_status.c b/drivers/power/suppl
 new file mode 100644
 --- /dev/null
 +++ b/drivers/power/supply/pmi8994_charger_status.c
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,439 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Read-only PMI8994 charger status candidate for Bullhead.
@@ -332,7 +332,8 @@ new file mode 100644
 +
 +static const struct power_supply_desc pmi8994_battery_desc = {
 +	.name = "battery",
-+	.type = POWER_SUPPLY_TYPE_BATTERY,
++	/* Status-only endpoint; the FG owns Battery/SOC for UPower. */
++	.type = POWER_SUPPLY_TYPE_UNKNOWN,
 +	.properties = pmi8994_battery_properties,
 +	.num_properties = ARRAY_SIZE(pmi8994_battery_properties),
 +	.get_property = pmi8994_battery_get_property,

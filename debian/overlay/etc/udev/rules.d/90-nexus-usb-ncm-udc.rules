@@ -1,0 +1,15 @@
+# Re-apply the Nexus 5X USB NCM gadget when a UDC is present or appears.
+#
+# Device scope: Bullhead Debian host (systemd 257.13), boot unit
+# /etc/systemd/system/nexus-usb-ncm-gadget.service and script
+# /usr/local/sbin/nexus-usb-ncm-gadget.
+#
+# Why ACTION!="remove": avoids change events dropping SYSTEMD_WANTS from the
+# udev db and matches Debian's /usr/lib/udev/rules.d/99-systemd.rules.
+# Uses += so it appends alongside usb-gadget.target instead of overwriting it.
+# Triggers the short-lived oneshot unit nexus-usb-ncm-udc-retrigger.service,
+# which runs /usr/local/libexec/nexus-usb-ncm-udc-retrigger (flock-serialized
+# within the helper; no USB role/OTG writes).
+#
+# Rollback: remove this rule file and run `udevadm control --reload`.
+ACTION!="remove", SUBSYSTEM=="udc", TAG+="systemd", ENV{SYSTEMD_WANTS}+="nexus-usb-ncm-udc-retrigger.service"

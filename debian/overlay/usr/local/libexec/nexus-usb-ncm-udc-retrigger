@@ -1,0 +1,273 @@
+#!/bin/sh
+# Serialized UDC-appearance helper for nexus-usb-ncm-udc-retrigger.service.
+# Does not touch USB role, OTG, or registers; never removes/overwrites gadgets.
+#
+# Note: flock serializes concurrent runs of THIS helper only. The original
+# boot script (/usr/local/sbin/nexus-usb-ncm-gadget) does not hold this lock.
+set -eu
+
+SYSFS_ROOT=${NEXUS_NCM_SYSFS_ROOT:-/sys}
+CONFIGFS=${NEXUS_NCM_CONFIGFS:-$SYSFS_ROOT/kernel/config}
+GADGET="$CONFIGFS/usb_gadget/nexus-debian"
+ORIG_SCRIPT=${NEXUS_NCM_ORIG_SCRIPT:-/usr/local/sbin/nexus-usb-ncm-gadget}
+LOCK_FILE=${NEXUS_NCM_LOCK_FILE:-/run/nexus-usb-ncm-udc-retrigger.lock}
+FLOCK_BIN=${NEXUS_NCM_FLOCK_BIN:-/usr/bin/flock}
+CHECK_MOUNT=${NEXUS_NCM_CHECK_MOUNT:-1}
+RECHECK_DELAY=${NEXUS_NCM_RECHECK_DELAY:-0.5}
+
+log_info() { printf 'USB NCM retrigger: %s\n' "$*"; }
+log_err()  { printf 'USB NCM retrigger: ERROR: %s\n' "$*" >&2; }
+
+if [ "${NEXUS_NCM_LOCKED:-0}" != 1 ]; then
+    if [ ! -x "$FLOCK_BIN" ]; then
+        log_err "flock missing or not executable: $FLOCK_BIN"
+        exit 1
+    fi
+    NEXUS_NCM_LOCKED=1 exec "$FLOCK_BIN" -w 15 "$LOCK_FILE" "$0" "$@"
+fi
+
+if [ "$CHECK_MOUNT" = 1 ]; then
+    mkdir -p "$CONFIGFS"
+    if ! mountpoint -q "$CONFIGFS"; then
+        if ! mount -t configfs none "$CONFIGFS"; then
+            log_err "configfs unavailable or mount failed at $CONFIGFS"
+            exit 1
+        fi
+    fi
+fi
+
+# Returns 0 on readable file (stdout = contents), 1 on missing/unreadable/error.
+read_attr() {
+    [ -r "$1" ] || return 1
+    cat -- "$1"
+}
+
+usb0_status() {
+    if [ -e "$SYSFS_ROOT/class/net/usb0" ]; then
+        printf 'present'
+    else
+        printf 'absent'
+    fi
+}
+
+# Sets FOUND_UDC and UDC_COUNT; exits 1 on unreadable class/udc (fail closed).
+scan_udcs() {
+    FOUND_UDC=''
+    UDC_COUNT=0
+    UDC_LIST=''
+    if [ ! -e "$SYSFS_ROOT/class/udc" ]; then
+        return 0
+    fi
+    if [ ! -d "$SYSFS_ROOT/class/udc" ] || \
+       [ ! -r "$SYSFS_ROOT/class/udc" ] || \
+       [ ! -x "$SYSFS_ROOT/class/udc" ]; then
+        log_err "cannot read $SYSFS_ROOT/class/udc"
+        exit 1
+    fi
+    for udc_cand in "$SYSFS_ROOT/class/udc"/*; do
+        [ -e "$udc_cand" ] || continue
+        udc_name=${udc_cand##*/}
+        UDC_COUNT=$((UDC_COUNT + 1))
+        if [ -z "$FOUND_UDC" ]; then
+            FOUND_UDC="$udc_name"
+            UDC_LIST="$udc_name"
+        else
+            UDC_LIST="$UDC_LIST $udc_name"
+        fi
+    done
+}
+
+# Checks whether any OTHER gadget is already bound to $1.
+# Returns 0 = none, 2 = occupied by another gadget; exits 1 on read error.
+check_other_gadgets() {
+    target_udc="$1"
+    [ -e "$CONFIGFS/usb_gadget" ] || return 0
+    if [ ! -d "$CONFIGFS/usb_gadget" ] || \
+       [ ! -r "$CONFIGFS/usb_gadget" ] || \
+       [ ! -x "$CONFIGFS/usb_gadget" ]; then
+        log_err "cannot read $CONFIGFS/usb_gadget"
+        exit 1
+    fi
+    for other_g in "$CONFIGFS/usb_gadget"/*; do
+        [ -e "$other_g" ] || [ -L "$other_g" ] || continue
+        [ "$other_g" = "$GADGET" ] && continue
+        [ -d "$other_g" ] || continue
+        [ -e "$other_g/UDC" ] || continue
+        if ! other_udc=$(read_attr "$other_g/UDC"); then
+            log_err "failed to read $other_g/UDC"
+            exit 1
+        fi
+        if [ "$other_udc" = "$target_udc" ]; then
+            log_info "UDC $target_udc bound by other gadget $other_g; skipping"
+            return 2
+        fi
+    done
+    return 0
+}
+
+# Validates unbound $GADGET matches the expected nexus-debian NCM layout.
+# Returns 0 = safe to bind, 2 = unknown/incomplete (skip); exits 1 = read error.
+validate_unbound_gadget() {
+    for req_dir in \
+        "$GADGET/strings/0x409" \
+        "$GADGET/configs/c.1" \
+        "$GADGET/functions/ncm.usb0"
+    do
+        if [ ! -d "$req_dir" ]; then
+            log_info "incomplete gadget (missing dir $req_dir); skipping"
+            return 2
+        fi
+    done
+
+    for attr_pair in "idVendor:0x1d6b" "idProduct:0x0104"; do
+        attr_name=${attr_pair%%:*}
+        attr_want=${attr_pair#*:}
+        attr_path="$GADGET/$attr_name"
+        if [ ! -e "$attr_path" ]; then
+            log_info "incomplete gadget (missing $attr_name); skipping"
+            return 2
+        fi
+        if ! attr_got=$(read_attr "$attr_path"); then
+            log_err "failed to read $attr_path"
+            exit 1
+        fi
+        if [ "$attr_got" != "$attr_want" ]; then
+            log_info "unknown gadget ($attr_name=$attr_got != $attr_want); skipping"
+            return 2
+        fi
+    done
+
+    ncm_link="$GADGET/configs/c.1/ncm.usb0"
+    ncm_func="$GADGET/functions/ncm.usb0"
+    if [ ! -L "$ncm_link" ]; then
+        log_info "incomplete gadget ($ncm_link is not a symlink); skipping"
+        return 2
+    fi
+    link_target=$(readlink -f -- "$ncm_link" 2>/dev/null || true)
+    func_target=$(readlink -f -- "$ncm_func" 2>/dev/null || true)
+    if [ -z "$link_target" ] || [ -z "$func_target" ] || \
+       [ "$link_target" != "$func_target" ]; then
+        log_info "unexpected symlink target $ncm_link -> ${link_target:-<err>}; skipping"
+        return 2
+    fi
+
+    for cfg_entry in "$GADGET/configs/c.1"/*; do
+        [ -L "$cfg_entry" ] || continue
+        if [ "$cfg_entry" != "$ncm_link" ]; then
+            log_info "unexpected function link $cfg_entry in c.1; skipping"
+            return 2
+        fi
+    done
+    return 0
+}
+
+pass=1
+while [ "$pass" -le 2 ]; do
+    scan_udcs
+    u0=$(usb0_status)
+
+    if [ "$UDC_COUNT" -eq 0 ]; then
+        if [ "$pass" -eq 1 ]; then
+            log_info "no UDC on pass 1 (usb0=$u0); re-checking after ${RECHECK_DELAY}s"
+            sleep "$RECHECK_DELAY"
+            pass=2
+            continue
+        fi
+        log_info "no UDC after final check (usb0=$u0); leaving state untouched"
+        exit 0
+    fi
+
+    if [ "$UDC_COUNT" -gt 1 ]; then
+        log_info "multiple UDCs ($UDC_LIST, usb0=$u0); skipping ambiguous target"
+        exit 0
+    fi
+
+    UDC="$FOUND_UDC"
+
+    if [ -L "$GADGET" ] && [ ! -e "$GADGET" ]; then
+        log_info "unexpected dangling symlink at $GADGET (usb0=$u0); skipping"
+        exit 0
+    fi
+
+    if [ -e "$GADGET" ]; then
+        if [ ! -d "$GADGET" ]; then
+            log_info "unexpected non-directory at $GADGET (usb0=$u0); skipping"
+            exit 0
+        fi
+        if [ ! -e "$GADGET/UDC" ]; then
+            log_info "incomplete gadget (missing $GADGET/UDC, usb0=$u0); skipping"
+            exit 0
+        fi
+        if ! bound_udc=$(read_attr "$GADGET/UDC"); then
+            log_err "failed to read $GADGET/UDC"
+            exit 1
+        fi
+        if [ -n "$bound_udc" ]; then
+            log_info "already bound ($GADGET -> $bound_udc, usb0=$u0); leaving untouched"
+            exit 0
+        fi
+
+        other_rc=0
+        check_other_gadgets "$UDC" || other_rc=$?
+        [ "$other_rc" -eq 2 ] && exit 0
+
+        val_rc=0
+        validate_unbound_gadget || val_rc=$?
+        [ "$val_rc" -eq 2 ] && exit 0
+
+        if ! printf '%s\n' "$UDC" > "$GADGET/UDC"; then
+            log_err "failed to bind $GADGET to $UDC"
+            exit 1
+        fi
+        if ! after_udc=$(read_attr "$GADGET/UDC"); then
+            log_err "failed to verify $GADGET/UDC after bind"
+            exit 1
+        fi
+        if [ "$after_udc" != "$UDC" ]; then
+            log_err "post-bind mismatch: $GADGET/UDC='$after_udc' expected '$UDC'"
+            exit 1
+        fi
+        log_info "bound existing gadget $GADGET to $UDC (usb0=$u0)"
+        exit 0
+    fi
+
+    other_rc=0
+    check_other_gadgets "$UDC" || other_rc=$?
+    [ "$other_rc" -eq 2 ] && exit 0
+
+    if [ ! -x "$ORIG_SCRIPT" ]; then
+        log_err "original script missing or not executable: $ORIG_SCRIPT"
+        exit 1
+    fi
+    log_info "no gadget at $GADGET; running $ORIG_SCRIPT for $UDC (usb0=$u0)"
+    orig_rc=0
+    "$ORIG_SCRIPT" || orig_rc=$?
+    if [ "$orig_rc" -ne 0 ]; then
+        log_err "$ORIG_SCRIPT exited with status $orig_rc"
+        exit "$orig_rc"
+    fi
+
+    if [ -e "$GADGET" ]; then
+        if [ ! -e "$GADGET/UDC" ]; then
+            log_err "$ORIG_SCRIPT created $GADGET without UDC file"
+            exit 1
+        fi
+        if ! after_udc=$(read_attr "$GADGET/UDC"); then
+            log_err "failed to read $GADGET/UDC after $ORIG_SCRIPT"
+            exit 1
+        fi
+        if [ "$after_udc" = "$UDC" ]; then
+            log_info "bound $GADGET to $UDC via $ORIG_SCRIPT"
+            exit 0
+        fi
+        log_err "$ORIG_SCRIPT exited 0 but $GADGET/UDC='${after_udc:-<empty>}' (expected $UDC)"
+        exit 1
+    fi
+
+    if [ -e "$SYSFS_ROOT/class/net/usb0" ]; then
+        log_info "$ORIG_SCRIPT exited 0 without $GADGET (usb0 present; not claiming bound)"
+        exit 0
+    fi
+    log_err "$ORIG_SCRIPT exited 0 without creating $GADGET or binding $UDC"
+    exit 1
+done

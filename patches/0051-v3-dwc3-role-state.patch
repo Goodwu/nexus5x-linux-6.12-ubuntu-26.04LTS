@@ -1,0 +1,45 @@
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -335,6 +335,7 @@
+ 	bool was_valid, request_valid, role_current, charge_current;
+ 	bool charge_token_valid;
+ 	bool host_commit = false, forced_device = false;
++	bool had_dr_role;
+ 	u64 role_generation, charge_generation;
+ 	int ret, pm_ret;
+ 	u32 reg, requested_dr_role;
+@@ -389,6 +390,12 @@
+ 	if (desired_dr_role == DWC3_GCTL_PRTCAP_OTG && dwc->edev)
+ 		goto out;
+ 
++	/* Snapshot the old role before teardown; the cancel path below clears
++	 * dwc->current_dr_role and CoreSoftReset still needs to know whether a
++	 * previous role actually existed. */
++	had_dr_role = dwc->current_dr_role &&
++		dwc->current_dr_role != DWC3_GCTL_PRTCAP_INVALID;
++
+ 	switch (dwc->current_dr_role) {
+ 	case DWC3_GCTL_PRTCAP_HOST:
+ 		dwc3_host_exit(dwc);
+@@ -409,11 +416,20 @@
+ 		break;
+ 	}
+ 
++	/* The old role is torn down and nothing is initialized. Record the
++	 * torn-down state so __dwc3_set_mode() re-entry and the PM/DRD paths
++	 * cannot mistake the intermediate state for a live HOST or DEVICE.
++	 * dwc3_usb_role_switch_get() reports USB_ROLE_NONE while
++	 * current_dr_role is DWC3_GCTL_PRTCAP_INVALID. */
++	spin_lock_irqsave(&dwc->lock, flags);
++	dwc->current_dr_role = DWC3_GCTL_PRTCAP_INVALID;
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
+ 	/*
+ 	 * When current_dr_role is not set, there's no role switching.
+ 	 * Only perform GCTL.CoreSoftReset when there's DRD role switching.
+ 	 */
+-	if (dwc->current_dr_role && ((DWC3_IP_IS(DWC3) ||
++	if (had_dr_role && ((DWC3_IP_IS(DWC3) ||
+ 			DWC3_VER_IS_PRIOR(DWC31, 190A)) &&
+ 			desired_dr_role != DWC3_GCTL_PRTCAP_OTG)) {
+ 		reg = dwc3_readl(dwc->regs, DWC3_GCTL);

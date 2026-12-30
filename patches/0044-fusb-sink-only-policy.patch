@@ -1,0 +1,97 @@
+--- a/drivers/usb/misc/fusb301.c
++++ b/drivers/usb/misc/fusb301.c
+@@ -13,6 +13,11 @@
+  * at boot is not dropped. Not ported: the software Try.SNK emulation (it
+  * only matters between two dual-role ports), accessory and current
+  * advertisement handling, the rev 1.0 BC level workaround.
++ *
++ * Isolated candidate fusb301-sink-only-20261226, based on
++ * target-role-fault-guard-20261226. Adds an opt-in sink_only parameter
++ * (default false; built-in bootarg fusb301.sink_only=1) that keeps the
++ * controller in SNK-only and refuses all VBUS-source / HOST requests.
+  */
+ 
+ #include <linux/delay.h>
+@@ -33,6 +38,7 @@
+ #define REG_TYPE		0x12
+ #define REG_INT			0x13
+ 
++#define MODE_SNK		BIT(2)
+ #define MODE_DRP_ACC		BIT(5)
+ #define MODE_DRP		BIT(4)
+ 
+@@ -70,6 +76,15 @@
+  */
+ static bool fusb301_boot_fault;
+ 
++/*
++ * Opt-in for a USB-gadget router: keep the CC controller sink-only and never
++ * source VBUS or request HOST. Read-only and false by default so normal
++ * dual-role behavior is unchanged unless fusb301.sink_only=1 is passed.
++ */
++static bool sink_only;
++module_param(sink_only, bool, 0444);
++MODULE_PARM_DESC(sink_only, "Keep FUSB301 sink-only: never source VBUS or request USB_ROLE_HOST");
++
+ static void fusb301_mark_fault(struct fusb301 *f)
+ {
+ 	f->faulted = true;
+@@ -92,6 +107,9 @@
+ {
+ 	int ret;
+ 
++	/* Sink-only refuses every attempt to source, regardless of latch state. */
++	if (on && sink_only)
++		return -EIO;
+ 	if (on && (f->faulted || fusb301_boot_fault ||
+ 		   usb_role_switch_fault_latched(f->role_sw)))
+ 		return -EIO;
+@@ -119,6 +137,9 @@
+ {
+ 	int ret;
+ 
++	/* Sink-only refuses every attempt to request HOST, even a cached one. */
++	if (role == USB_ROLE_HOST && sink_only)
++		return -EIO;
+ 	if (role == USB_ROLE_HOST &&
+ 	    (f->faulted || fusb301_boot_fault ||
+ 	     usb_role_switch_fault_latched(f->role_sw)))
+@@ -183,6 +204,8 @@
+ 			return type;
+ 		switch (type & (TYPE_SNK | TYPE_SRC)) {
+ 		case TYPE_SNK:
++			if (sink_only)
++				break;
+ 			if ((status & STATUS_VBUS_OK) && !f->vbus_vote) {
+ 				dev_warn(&f->client->dev, "sink attached but VBUS present\n");
+ 				return 0;
+@@ -193,6 +216,8 @@
+ 			break;
+ 		default:
+ 			/* Accessories are unsupported. Never start sourcing here. */
++			if (sink_only)
++				break;
+ 			return f->vbus_vote ? -EPROTO : 0;
+ 		}
+ 	}
+@@ -294,7 +319,19 @@
+ 	      fusb301_write(f, REG_MASK, 0);
+ 	if (ret)
+ 		goto err;
+-	if (!(mode & (MODE_DRP | MODE_DRP_ACC))) {
++	if (sink_only) {
++		/*
++		 * Sink-only: never program DRP. Preserve an already SNK-only
++		 * controller; otherwise select SNK and enable error recovery in
++		 * the same write order as the default reprogramming path.
++		 */
++		if (mode != MODE_SNK) {
++			ret = fusb301_write(f, REG_MODES, MODE_SNK) ?:
++			      fusb301_write(f, REG_MANUAL, MANUAL_ERR_REC);
++			if (ret)
++				goto err;
++		}
++	} else if (!(mode & (MODE_DRP | MODE_DRP_ACC))) {
+ 		ret = fusb301_write(f, REG_MODES, MODE_DRP) ?:
+ 		      fusb301_write(f, REG_MANUAL, MANUAL_ERR_REC);
+ 		if (ret)

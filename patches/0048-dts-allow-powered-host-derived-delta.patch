@@ -1,0 +1,10 @@
+--- a/arch/arm64/boot/dts/qcom/bullhead-usb.dtsi
++++ b/arch/arm64/boot/dts/qcom/bullhead-usb.dtsi
+@@ -43,6 +43,7 @@
+ 	typec@21 {
+ 		compatible = "fcs,fusb301";
+ 		reg = <0x21>;
++		fcs,allow-powered-host;
+ 		interrupts-extended = <&tlmm 57 IRQ_TYPE_EDGE_FALLING>;
+ 		pinctrl-names = "default";
+ 		pinctrl-0 = <&fusb301_int_default>;

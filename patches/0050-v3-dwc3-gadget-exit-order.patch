@@ -1,0 +1,44 @@
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -4832,18 +4832,39 @@
+ 
+ void dwc3_gadget_exit(struct dwc3 *dwc)
+ {
++	struct usb_gadget	*gadget;
++	u8			epnum;
++
+ 	if (!dwc->gadget)
+ 		return;
+ 
++	/*
++	 * Keep dwc->gadget valid until usb_del_gadget() and
++	 * dwc3_gadget_free_endpoints() have returned. usb_del_gadget() can
++	 * synchronously unbind a bound gadget driver and invoke
++	 * ->pullup(0); the resulting soft disconnect still dereferences
++	 * dwc->gadget (dwc3_send_gadget_ep_cmd() reads dwc->gadget->speed,
++	 * and the gadget IRQ can dereference it before free_irq), so
++	 * clearing it earlier is a use-after-free, not an idiom.
++	 */
++	gadget = dwc->gadget;
+ 	dwc3_enable_susphy(dwc, true);
+-	usb_del_gadget(dwc->gadget);
++	usb_del_gadget(gadget);
+ 	dwc3_gadget_free_endpoints(dwc);
+-	usb_put_gadget(dwc->gadget);
++	for (epnum = 0; epnum < DWC3_ENDPOINTS_NUM; epnum++)
++		dwc->eps[epnum] = NULL;
++	dwc->gadget = NULL;
++	usb_put_gadget(gadget);
+ 	dma_free_coherent(dwc->sysdev, DWC3_BOUNCE_SIZE, dwc->bounce,
+ 			  dwc->bounce_addr);
++	dwc->bounce = NULL;
++	dwc->bounce_addr = 0;
+ 	kfree(dwc->setup_buf);
++	dwc->setup_buf = NULL;
+ 	dma_free_coherent(dwc->sysdev, sizeof(*dwc->ep0_trb) * 2,
+ 			  dwc->ep0_trb, dwc->ep0_trb_addr);
++	dwc->ep0_trb = NULL;
++	dwc->ep0_trb_addr = 0;
+ }
+ 
+ int dwc3_gadget_suspend(struct dwc3 *dwc)

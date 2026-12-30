@@ -1,0 +1,26 @@
+diff --git a/arch/arm64/boot/dts/qcom/pmi8994.dtsi b/arch/arm64/boot/dts/qcom/pmi8994.dtsi
+index e67db4c4a..8d6497a9a 100644
+--- a/arch/arm64/boot/dts/qcom/pmi8994.dtsi
++++ b/arch/arm64/boot/dts/qcom/pmi8994.dtsi
+@@ -103,6 +103,21 @@ fg@4000 {
+ 			status = "okay";
+ 		};
+ 
++		/*
++		 * Read-only SID2 main-charge register view (cmd_chg/chgr_cfg2/
++		 * otg_trim6, 0400, no writes; SEC_ACCESS 0x11d0 deliberately
++		 * not exposed).  Node shape and reg/unit mirror the reviewed
++		 * trim DTB 2a864457: pmic@2 is #address-cells=<1>
++		 * #size-cells=<0>, so reg is a single SID2 block address cell
++		 * exactly as the built-in pmi8994-charge-regs probe checks
++		 * require (addr_cells 1, size_cells 0, reg == 0x1200).
++		 */
++		charger@1200 {
++			compatible = "qcom,pmi8994-charge-regs";
++			reg = <0x1200>;
++			status = "okay";
++		};
++
+ 		pmi8994_gpios: gpio@c000 {
+ 			compatible = "qcom,pmi8994-gpio", "qcom,spmi-gpio";
+ 			reg = <0xc000>;

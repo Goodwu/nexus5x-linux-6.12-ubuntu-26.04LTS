@@ -1,0 +1,1763 @@
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -9,6 +9,9 @@
+  */
+ 
+ #include <linux/clk.h>
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++#include <linux/atomic.h>
++#endif
+ #include <linux/version.h>
+ #include <linux/module.h>
+ #include <linux/kernel.h>
+@@ -33,6 +36,10 @@
+ #include <linux/usb/ch9.h>
+ #include <linux/usb/gadget.h>
+ #include <linux/usb/of.h>
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++#include <soc/qcom/qcom-spmi-pmic.h>
++#endif
++
+ #include <linux/usb/otg.h>
+ 
+ #include "core.h"
+@@ -43,6 +50,26 @@
+ #include "../host/xhci-ext-caps.h"
+ 
+ #define DWC3_DEFAULT_AUTOSUSPEND_DELAY	5000 /* ms */
++
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++/* Shared tokens cannot collide when the same DWC3 device is rebound. */
++static atomic64_t dwc3_main_role_binding_seed = ATOMIC64_INIT(1);
++
++static u64 dwc3_main_role_generation_next(void)
++{
++	s64 seed, next;
++
++	do {
++		seed = atomic64_read(&dwc3_main_role_binding_seed);
++		if (seed <= 0 || seed == S64_MAX)
++			return U64_MAX;
++		next = seed + 1;
++	} while (atomic64_cmpxchg(&dwc3_main_role_binding_seed, seed, next) !=
++		 seed);
++
++	return next;
++}
++#endif
+ 
+ /**
+  * dwc3_get_dr_mode - Validates and sets dr_mode
+@@ -157,6 +184,360 @@
+ 	dwc->current_dr_role = mode;
+ }
+ 
++/*
++ * Enforce the per-switch port fault latch at the DWC3 role commit point.
++ * When HOST is requested, take the role switch HOST commit gate and hold it
++ * until the worker finishes the HOST transition (and any V4 role
++ * prepare/commit). If the latch already won, replace the pending HOST
++ * request with DEVICE so a latched fault can neither enter HOST nor leave a
++ * previously active HOST in place. Without a role switch there is no latch
++ * and the legacy path is unchanged.
++ */
++static u32 dwc3_role_after_latch(struct dwc3 *dwc, u32 desired_dr_role,
++				 bool *host_commit)
++{
++	*host_commit = false;
++
++	if (desired_dr_role != DWC3_GCTL_PRTCAP_HOST)
++		return desired_dr_role;
++
++	if (usb_role_switch_begin_host_commit(dwc->role_sw)) {
++		*host_commit = true;
++		return desired_dr_role;
++	}
++
++	dev_warn_ratelimited(dwc->dev,
++			     "HOST role refused by latched port fault, forcing DEVICE\n");
++	return DWC3_GCTL_PRTCAP_DEVICE;
++}
++
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++static u64 dwc3_main_role_request(struct dwc3 *dwc, u32 mode)
++{
++	unsigned long flags;
++	u64 usb_generation, charge_generation;
++	bool keep_valid, charge_valid;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	if (dwc->main_role_removing) {
++		spin_unlock_irqrestore(&dwc->lock, flags);
++		return 0;
++	}
++	keep_valid = dwc->main_role_state_valid &&
++		mode == dwc->current_dr_role;
++	if (dwc->main_role_generation >= U64_MAX - 1) {
++		usb_generation = U64_MAX;
++		dwc->main_role_generation = U64_MAX;
++		dwc->main_role_request_valid = false;
++	} else {
++		usb_generation = ++dwc->main_role_generation;
++		dwc->main_role_request_valid = true;
++	}
++	charge_generation = dwc3_main_role_generation_next();
++	charge_valid = charge_generation != U64_MAX &&
++		!dwc->main_role_pm_suspended;
++
++	/* Revoke the previous provider token before workers can see this request. */
++	if (charge_valid)
++		qcom_pmi8994_otg_role_pending(dwc->dev, charge_generation);
++	else
++		qcom_pmi8994_otg_role_revoke(dwc->dev, charge_generation);
++
++	dwc->charge_role_generation = charge_generation;
++	dwc->charge_request_valid = charge_valid;
++	dwc->desired_dr_role = mode;
++	dwc->main_role_state_valid = keep_valid;
++	spin_unlock_irqrestore(&dwc->lock, flags);
++	return usb_generation;
++}
++
++static u64 dwc3_main_role_revoke(struct dwc3 *dwc)
++{
++	unsigned long flags;
++	u64 generation;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	generation = dwc3_main_role_generation_next();
++	dwc->charge_role_generation = generation;
++	dwc->charge_request_valid = false;
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
++	qcom_pmi8994_otg_role_revoke(dwc->dev, generation);
++	return generation;
++}
++
++static u64 dwc3_main_role_quiesce(struct dwc3 *dwc)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	dwc->drd_stopping = true;
++	dwc->main_role_removing = true;
++	dwc->main_role_request_valid = false;
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
++	return dwc3_main_role_revoke(dwc);
++}
++
++static void dwc3_main_role_pm_suspend_latch(struct dwc3 *dwc)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	if (!dwc->main_role_removing)
++		dwc->main_role_pm_suspended = true;
++	spin_unlock_irqrestore(&dwc->lock, flags);
++}
++
++static void dwc3_main_role_pm_resume_ready(struct dwc3 *dwc)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	if (!dwc->main_role_removing)
++		dwc->main_role_pm_suspended = false;
++	spin_unlock_irqrestore(&dwc->lock, flags);
++}
++
++static void dwc3_main_role_pm_resume_failed(struct dwc3 *dwc)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	dwc->main_role_state_valid = false;
++	dwc->main_role_pm_suspended = true;
++	spin_unlock_irqrestore(&dwc->lock, flags);
++}
++
++static bool dwc3_main_role_finish(struct dwc3 *dwc, u64 generation,
++				  bool initialized)
++{
++	unsigned long flags;
++	bool gen_is_current;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	gen_is_current = generation != U64_MAX &&
++		generation == dwc->main_role_generation &&
++		dwc->main_role_request_valid && !dwc->main_role_removing;
++	dwc->main_role_state_valid = gen_is_current && initialized;
++	spin_unlock_irqrestore(&dwc->lock, flags);
++	return gen_is_current && initialized;
++}
++#endif
++
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++static void __dwc3_set_mode(struct work_struct *work)
++{
++	struct dwc3 *dwc = work_to_dwc(work);
++	unsigned long flags;
++	enum usb_role role = USB_ROLE_NONE;
++	bool usb_initialized = false, charge_ready = true;
++	bool was_valid, request_valid, role_current, charge_current;
++	bool charge_token_valid;
++	bool host_commit = false, forced_device = false;
++	u64 role_generation, charge_generation;
++	int ret, pm_ret;
++	u32 reg, requested_dr_role;
++	u32 desired_dr_role;
++	int i;
++
++	mutex_lock(&dwc->mutex);
++	spin_lock_irqsave(&dwc->lock, flags);
++	desired_dr_role = dwc->desired_dr_role;
++	role_generation = dwc->main_role_generation;
++	charge_generation = dwc->charge_role_generation;
++	was_valid = dwc->main_role_state_valid;
++	request_valid = dwc->main_role_request_valid &&
++		!dwc->main_role_removing;
++	charge_token_valid = dwc->charge_request_valid &&
++		!dwc->main_role_pm_suspended;
++	spin_unlock_irqrestore(&dwc->lock, flags);
++	if (!request_valid)
++		goto finish;
++
++	pm_ret = pm_runtime_get_sync(dwc->dev);
++	if (pm_ret < 0)
++		charge_ready = false;
++
++	if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_OTG)
++		dwc3_otg_update(dwc, 0);
++
++	if (!desired_dr_role)
++		goto out;
++
++	requested_dr_role = desired_dr_role;
++	desired_dr_role = dwc3_role_after_latch(dwc, desired_dr_role,
++						&host_commit);
++	forced_device = requested_dr_role == DWC3_GCTL_PRTCAP_HOST &&
++			desired_dr_role == DWC3_GCTL_PRTCAP_DEVICE;
++
++	/*
++	 * A same-role shortcut is only valid while the confirmation state is
++	 * still valid (or PM suspend is active). After a latched HOST request
++	 * is forced to DEVICE, a later DEVICE request (e.g. the FUSB quiesce
++	 * request) can arrive with was_valid=false; it must perform a real
++	 * DEVICE re-init so the newest generation commits its confirmation
++	 * instead of relying on the possibly stale forced worker.
++	 */
++	if (desired_dr_role == dwc->current_dr_role && !forced_device &&
++	    (was_valid || dwc->main_role_pm_suspended)) {
++		usb_initialized = was_valid;
++		charge_ready = charge_ready && was_valid;
++		goto out;
++	}
++
++	if (desired_dr_role == DWC3_GCTL_PRTCAP_OTG && dwc->edev)
++		goto out;
++
++	switch (dwc->current_dr_role) {
++	case DWC3_GCTL_PRTCAP_HOST:
++		dwc3_host_exit(dwc);
++		break;
++	case DWC3_GCTL_PRTCAP_DEVICE:
++		dwc3_gadget_exit(dwc);
++		dwc3_event_buffers_cleanup(dwc);
++		break;
++	case DWC3_GCTL_PRTCAP_OTG:
++		dwc3_otg_exit(dwc);
++		dwc->drd_otg_initialized = false;
++		spin_lock_irqsave(&dwc->lock, flags);
++		dwc->desired_otg_role = DWC3_OTG_ROLE_IDLE;
++		spin_unlock_irqrestore(&dwc->lock, flags);
++		dwc3_otg_update(dwc, 1);
++		break;
++	default:
++		break;
++	}
++
++	/*
++	 * When current_dr_role is not set, there's no role switching.
++	 * Only perform GCTL.CoreSoftReset when there's DRD role switching.
++	 */
++	if (dwc->current_dr_role && ((DWC3_IP_IS(DWC3) ||
++			DWC3_VER_IS_PRIOR(DWC31, 190A)) &&
++			desired_dr_role != DWC3_GCTL_PRTCAP_OTG)) {
++		reg = dwc3_readl(dwc->regs, DWC3_GCTL);
++		reg |= DWC3_GCTL_CORESOFTRESET;
++		dwc3_writel(dwc->regs, DWC3_GCTL, reg);
++
++		/*
++		 * Wait for internal clocks to synchronized. DWC_usb31 and
++		 * DWC_usb32 may need at least 50ms (less for DWC_usb3). To
++		 * keep it consistent across different IPs, let's wait up to
++		 * 100ms before clearing GCTL.CORESOFTRESET.
++		 */
++		msleep(100);
++
++		reg = dwc3_readl(dwc->regs, DWC3_GCTL);
++		reg &= ~DWC3_GCTL_CORESOFTRESET;
++		dwc3_writel(dwc->regs, DWC3_GCTL, reg);
++	}
++
++	spin_lock_irqsave(&dwc->lock, flags);
++
++	dwc3_set_prtcap(dwc, desired_dr_role, false);
++
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
++	switch (desired_dr_role) {
++	case DWC3_GCTL_PRTCAP_HOST:
++		ret = dwc3_host_init(dwc);
++		if (ret) {
++			dev_err(dwc->dev, "failed to initialize host\n");
++			charge_ready = false;
++		} else {
++			usb_initialized = true;
++			if (dwc->usb2_phy &&
++			    otg_set_vbus(dwc->usb2_phy->otg, true))
++				charge_ready = false;
++
++			for (i = 0; i < dwc->num_usb2_ports; i++)
++				if (dwc->usb2_generic_phy[i] &&
++				    phy_set_mode(dwc->usb2_generic_phy[i],
++						 PHY_MODE_USB_HOST))
++					charge_ready = false;
++			for (i = 0; i < dwc->num_usb3_ports; i++)
++				if (dwc->usb3_generic_phy[i] &&
++				    phy_set_mode(dwc->usb3_generic_phy[i],
++						 PHY_MODE_USB_HOST))
++					charge_ready = false;
++
++			if (dwc->dis_split_quirk) {
++				reg = dwc3_readl(dwc->regs, DWC3_GUCTL3);
++				reg |= DWC3_GUCTL3_SPLITDISABLE;
++				dwc3_writel(dwc->regs, DWC3_GUCTL3, reg);
++			}
++		}
++		break;
++	case DWC3_GCTL_PRTCAP_DEVICE:
++		ret = dwc3_core_soft_reset(dwc);
++		if (ret) {
++			dev_err(dwc->dev, "failed to reset core for peripheral\n");
++			charge_ready = false;
++		}
++
++		dwc3_event_buffers_setup(dwc);
++
++		usb_initialized = true;
++		if (dwc->usb2_phy)
++			if (otg_set_vbus(dwc->usb2_phy->otg, false))
++				charge_ready = false;
++		if (dwc->usb2_generic_phy[0] &&
++		    phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_DEVICE))
++			charge_ready = false;
++		if (dwc->usb3_generic_phy[0] &&
++		    phy_set_mode(dwc->usb3_generic_phy[0], PHY_MODE_USB_DEVICE))
++			charge_ready = false;
++
++		ret = dwc3_gadget_init(dwc);
++		if (ret) {
++			dev_err(dwc->dev, "failed to initialize peripheral\n");
++			usb_initialized = false;
++			charge_ready = false;
++		}
++		break;
++	case DWC3_GCTL_PRTCAP_OTG:
++		dwc3_otg_init(dwc);
++		dwc->drd_otg_initialized = true;
++		dwc3_otg_update(dwc, 0);
++		usb_initialized = true;
++		break;
++	default:
++		break;
++	}
++
++out:
++	pm_runtime_mark_last_busy(dwc->dev);
++	pm_runtime_put_autosuspend(dwc->dev);
++	if (desired_dr_role == DWC3_GCTL_PRTCAP_HOST)
++		role = USB_ROLE_HOST;
++	else if (desired_dr_role == DWC3_GCTL_PRTCAP_DEVICE)
++		role = USB_ROLE_DEVICE;
++finish:
++	role_current = dwc3_main_role_finish(dwc, role_generation,
++					      usb_initialized && charge_ready);
++	mutex_unlock(&dwc->mutex);
++	spin_lock_irqsave(&dwc->lock, flags);
++	charge_current = charge_token_valid && charge_ready && role_current &&
++		charge_generation == dwc->charge_role_generation &&
++		dwc->charge_request_valid && !dwc->main_role_pm_suspended &&
++		!dwc->main_role_removing;
++	spin_unlock_irqrestore(&dwc->lock, flags);
++	if (charge_current &&
++	    !qcom_pmi8994_otg_role_prepare(dwc->dev, charge_generation)) {
++		qcom_pmi8994_otg_role_commit(dwc->dev, charge_generation, role,
++					     true);
++	}
++	/*
++	 * Release the HOST commit gate only after the V4 role preparation and
++	 * commit finished, so a concurrent latch cannot return before an
++	 * in-flight HOST commit has fully completed.
++	 */
++	if (host_commit)
++		usb_role_switch_end_host_commit(dwc->role_sw);
++}
++
++#else
+ static void __dwc3_set_mode(struct work_struct *work)
+ {
+ 	struct dwc3 *dwc = work_to_dwc(work);
+@@ -164,6 +545,7 @@
+ 	int ret;
+ 	u32 reg;
+ 	u32 desired_dr_role;
++	bool host_commit = false;
+ 	int i;
+ 
+ 	mutex_lock(&dwc->mutex);
+@@ -178,6 +560,9 @@
+ 
+ 	if (!desired_dr_role)
+ 		goto out;
++
++	desired_dr_role = dwc3_role_after_latch(dwc, desired_dr_role,
++						&host_commit);
+ 
+ 	if (desired_dr_role == dwc->current_dr_role)
+ 		goto out;
+@@ -278,16 +663,45 @@
+ 	}
+ 
+ out:
++	if (host_commit)
++		usb_role_switch_end_host_commit(dwc->role_sw);
+ 	pm_runtime_mark_last_busy(dwc->dev);
+ 	pm_runtime_put_autosuspend(dwc->dev);
+ 	mutex_unlock(&dwc->mutex);
+ }
+ 
++#endif
++
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
+ void dwc3_set_mode(struct dwc3 *dwc, u32 mode)
+ {
++	u64 generation;
++
++	if (dwc->dr_mode != USB_DR_MODE_OTG)
++		return;
++
++	/* Refuse new HOST requests immediately once the port fault is latched. */
++	if (mode == DWC3_GCTL_PRTCAP_HOST &&
++	    usb_role_switch_fault_latched(dwc->role_sw))
++		return;
++
++	generation = dwc3_main_role_request(dwc, mode);
++	if (!generation || generation == U64_MAX)
++		return;
++
++	queue_work(system_freezable_wq, &dwc->drd_work);
++}
++#else
++void dwc3_set_mode(struct dwc3 *dwc, u32 mode)
++{
+ 	unsigned long flags;
+ 
+ 	if (dwc->dr_mode != USB_DR_MODE_OTG)
++		return;
++
++	/* Refuse new HOST requests immediately once the port fault is latched. */
++	if (mode == DWC3_GCTL_PRTCAP_HOST &&
++	    usb_role_switch_fault_latched(dwc->role_sw))
+ 		return;
+ 
+ 	spin_lock_irqsave(&dwc->lock, flags);
+@@ -296,6 +710,7 @@
+ 
+ 	queue_work(system_freezable_wq, &dwc->drd_work);
+ }
++#endif
+ 
+ u32 dwc3_core_fifo_space(struct dwc3_ep *dep, u8 type)
+ {
+@@ -1610,8 +2025,16 @@
+ 	case USB_DR_MODE_OTG:
+ 		INIT_WORK(&dwc->drd_work, __dwc3_set_mode);
+ 		ret = dwc3_drd_init(dwc);
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++		if (ret) {
++			dwc3_main_role_quiesce(dwc);
++			dwc3_drd_exit(dwc);
++			return dev_err_probe(dev, ret, "failed to initialize dual-role\n");
++		}
++#else
+ 		if (ret)
+ 			return dev_err_probe(dev, ret, "failed to initialize dual-role\n");
++#endif
+ 		break;
+ 	default:
+ 		dev_err(dev, "Unsupported mode of operation %d\n", dwc->dr_mode);
+@@ -2156,6 +2579,9 @@
+ 		return -ENOMEM;
+ 
+ 	dwc->dev = dev;
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	dwc->main_role_generation = 0;
++#endif
+ 
+ 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+ 	if (!res) {
+@@ -2325,11 +2751,23 @@
+ static void dwc3_remove(struct platform_device *pdev)
+ {
+ 	struct dwc3	*dwc = platform_get_drvdata(pdev);
+-
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	u64 role_generation;
++	if (dwc->dr_mode == USB_DR_MODE_OTG)
++		role_generation = dwc3_main_role_quiesce(dwc);
++
++#endif
+ 	pm_runtime_get_sync(&pdev->dev);
+ 
+ 	dwc3_core_exit_mode(dwc);
+ 	dwc3_debugfs_exit(dwc);
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	if (dwc->dr_mode == USB_DR_MODE_OTG) {
++		cancel_work_sync(&dwc->drd_work);
++		role_generation = dwc3_main_role_revoke(dwc);
++		qcom_pmi8994_otg_role_prepare(dwc->dev, role_generation);
++	}
++#endif
+ 
+ 	dwc3_core_exit(dwc);
+ 	dwc3_ulpi_exit(dwc);
+@@ -2385,6 +2823,15 @@
+ 	u32 reg;
+ 	int i;
+ 	int ret;
++
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	/* Resume restores controller registers through a different path and has
++	 * no post-init role commit. Keep the charger gate closed across suspend. */
++	if (dwc->dr_mode == USB_DR_MODE_OTG) {
++		dwc3_main_role_pm_suspend_latch(dwc);
++		dwc3_main_role_revoke(dwc);
++	}
++#endif
+ 
+ 	if (!pm_runtime_suspended(dwc->dev) && !PMSG_IS_AUTO(msg)) {
+ 		dwc->susphy_state = (dwc3_readl(dwc->regs, DWC3_GUSB2PHYCFG(0)) &
+@@ -2404,8 +2851,13 @@
+ 		if (pm_runtime_suspended(dwc->dev))
+ 			break;
+ 		ret = dwc3_gadget_suspend(dwc);
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++		if (ret)
++			goto role_suspend_failed;
++#else
+ 		if (ret)
+ 			return ret;
++#endif
+ 		synchronize_irq(dwc->irq_gadget);
+ 		dwc3_core_exit(dwc);
+ 		break;
+@@ -2441,8 +2893,13 @@
+ 
+ 		if (dwc->current_otg_role == DWC3_OTG_ROLE_DEVICE) {
+ 			ret = dwc3_gadget_suspend(dwc);
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++			if (ret)
++				goto role_suspend_failed;
++#else
+ 			if (ret)
+ 				return ret;
++#endif
+ 			synchronize_irq(dwc->irq_gadget);
+ 		}
+ 
+@@ -2455,6 +2912,16 @@
+ 	}
+ 
+ 	return 0;
++
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++role_suspend_failed:
++	if (dwc->dr_mode == USB_DR_MODE_OTG) {
++		/* Suspend aborted while the device remains live. Let a fresh role
++		 * event submit a new generation; the revoked generation stays unknown. */
++		dwc3_main_role_pm_resume_ready(dwc);
++	}
++	return ret;
++#endif
+ }
+ 
+ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg)
+@@ -2470,7 +2937,15 @@
+ 			return ret;
+ 
+ 		dwc3_set_prtcap(dwc, DWC3_GCTL_PRTCAP_DEVICE, true);
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++		ret = dwc3_gadget_resume(dwc);
++		if (ret && dwc->dr_mode == USB_DR_MODE_OTG) {
++			dwc3_main_role_pm_resume_failed(dwc);
++			return ret;
++		}
++#else
+ 		dwc3_gadget_resume(dwc);
++#endif
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_HOST:
+ 		if (!PMSG_IS_AUTO(msg) && !device_may_wakeup(dwc->dev)) {
+@@ -2512,7 +2987,15 @@
+ 		if (dwc->current_otg_role == DWC3_OTG_ROLE_HOST) {
+ 			dwc3_otg_host_init(dwc);
+ 		} else if (dwc->current_otg_role == DWC3_OTG_ROLE_DEVICE) {
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++			ret = dwc3_gadget_resume(dwc);
++			if (ret) {
++				dwc3_main_role_pm_resume_failed(dwc);
++				return ret;
++			}
++#else
+ 			dwc3_gadget_resume(dwc);
++#endif
+ 		}
+ 
+ 		break;
+@@ -2525,6 +3008,14 @@
+ 		/* restore SUSPHY state to that before system suspend. */
+ 		dwc3_enable_susphy(dwc, dwc->susphy_state);
+ 	}
++
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	if (dwc->dr_mode == USB_DR_MODE_OTG) {
++		/* Resume restored hardware but did not replay a role request. Permit
++		 * the next extcon/role-switch event to establish a fresh generation. */
++		dwc3_main_role_pm_resume_ready(dwc);
++	}
++#endif
+ 
+ 	return 0;
+ }
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -1231,6 +1231,22 @@
+ 	enum usb_dr_mode	dr_mode;
+ 	u32			current_dr_role;
+ 	u32			desired_dr_role;
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	/* USB role state is separate from the PMIC charge confirmation token. */
++	u64			main_role_generation;
++	bool			main_role_state_valid;
++	bool			main_role_request_valid;
++	u64			charge_role_generation;
++	bool			charge_request_valid;
++	bool			main_role_removing;
++	bool			main_role_pm_suspended;
++#endif
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	bool			drd_stopping;
++	bool			drd_extcon_registered;
++	bool			drd_otg_irq_requested;
++	bool			drd_otg_initialized;
++#endif
+ 	struct extcon_dev	*edev;
+ 	struct notifier_block	edev_nb;
+ 	enum usb_phy_interface	hsphy_mode;
+--- a/drivers/usb/dwc3/drd.c
++++ b/drivers/usb/dwc3/drd.c
+@@ -325,6 +325,24 @@
+ 	dwc3_writel(dwc->regs, DWC3_OCTL, reg);
+ }
+ 
++static u32 dwc3_otg_guard_host(struct dwc3 *dwc, u32 desired_otg_role,
++			       bool *host_commit)
++{
++	*host_commit = false;
++
++	if (desired_otg_role != DWC3_OTG_ROLE_HOST)
++		return desired_otg_role;
++
++	if (usb_role_switch_begin_host_commit(dwc->role_sw)) {
++		*host_commit = true;
++		return desired_otg_role;
++	}
++
++	dev_warn_ratelimited(dwc->dev,
++			     "OTG HOST role refused by latched port fault, forcing DEVICE\n");
++	return DWC3_OTG_ROLE_DEVICE;
++}
++
+ void dwc3_otg_update(struct dwc3 *dwc, bool ignore_idstatus)
+ {
+ 	int ret;
+@@ -332,6 +350,7 @@
+ 	int id;
+ 	unsigned long flags;
+ 	int i;
++	bool host_commit = false;
+ 
+ 	if (dwc->dr_mode != USB_DR_MODE_OTG)
+ 		return;
+@@ -348,8 +367,14 @@
+ 					DWC3_OTG_ROLE_HOST;
+ 	}
+ 
+-	if (dwc->desired_otg_role == dwc->current_otg_role)
++	dwc->desired_otg_role = dwc3_otg_guard_host(dwc, dwc->desired_otg_role,
++						    &host_commit);
++
++	if (dwc->desired_otg_role == dwc->current_otg_role) {
++		if (host_commit)
++			usb_role_switch_end_host_commit(dwc->role_sw);
+ 		return;
++	}
+ 
+ 	switch (dwc->current_otg_role) {
+ 	case DWC3_OTG_ROLE_HOST:
+@@ -413,6 +438,9 @@
+ 	default:
+ 		break;
+ 	}
++
++	if (host_commit)
++		usb_role_switch_end_host_commit(dwc->role_sw);
+ }
+ 
+ static void dwc3_drd_update(struct dwc3 *dwc)
+@@ -464,6 +492,14 @@
+ 		break;
+ 	}
+ 
++	/*
++	 * Refuse HOST at request time as well as at the worker commit gate.
++	 * This covers USB_ROLE_NONE mapping to HOST through the default mode.
++	 */
++	if (mode == DWC3_GCTL_PRTCAP_HOST &&
++	    usb_role_switch_fault_latched(sw))
++		return -EIO;
++
+ 	dwc3_set_mode(dwc, mode);
+ 	return 0;
+ }
+@@ -515,14 +551,30 @@
+ 	dwc3_role_switch.get = dwc3_usb_role_switch_get;
+ 	dwc3_role_switch.driver_data = dwc;
+ 	dwc->role_sw = usb_role_switch_register(dwc->dev, &dwc3_role_switch);
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	if (IS_ERR(dwc->role_sw)) {
++		int ret = PTR_ERR(dwc->role_sw);
++
++		dwc->role_sw = NULL;
++		return ret;
++	}
++#else
+ 	if (IS_ERR(dwc->role_sw))
+ 		return PTR_ERR(dwc->role_sw);
++#endif
+ 
+ 	if (dwc->dev->of_node) {
+ 		/* populate connector entry */
+ 		int ret = devm_of_platform_populate(dwc->dev);
+ 
+ 		if (ret) {
++			/*
++			 * The initial dwc3_set_mode() above may have queued the
++			 * role worker and a running HOST commit may hold the
++			 * role switch gate; stop it before unregistering and
++			 * clearing role_sw.
++			 */
++			cancel_work_sync(&dwc->drd_work);
+ 			usb_role_switch_unregister(dwc->role_sw);
+ 			dwc->role_sw = NULL;
+ 			dev_err(dwc->dev, "DWC3 platform devices creation failed: %i\n", ret);
+@@ -553,6 +605,9 @@
+ 			dev_err(dwc->dev, "couldn't register cable notifier\n");
+ 			return ret;
+ 		}
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++		dwc->drd_extcon_registered = true;
++#endif
+ 
+ 		dwc3_drd_update(dwc);
+ 	} else {
+@@ -579,8 +634,14 @@
+ 			ret = -ENODEV;
+ 			return ret;
+ 		}
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++		dwc->drd_otg_irq_requested = true;
++#endif
+ 
+ 		dwc3_otg_init(dwc);
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++		dwc->drd_otg_initialized = true;
++#endif
+ 		dwc3_set_mode(dwc, DWC3_GCTL_PRTCAP_OTG);
+ 	}
+ 
+@@ -591,14 +652,35 @@
+ {
+ 	unsigned long flags;
+ 
+-	if (dwc->role_sw)
+-		usb_role_switch_unregister(dwc->role_sw);
+-
++	/*
++	 * Stop IRQ/notifier sources first so they cannot queue drd_work after
++	 * cancel_work_sync(), then stop the worker before unregistering the
++	 * role switch it uses.
++	 */
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	if (dwc->otg_irq && dwc->drd_otg_irq_requested) {
++		free_irq(dwc->otg_irq, dwc);
++		dwc->drd_otg_irq_requested = false;
++	}
++	if (dwc->edev && dwc->drd_extcon_registered) {
++		extcon_unregister_notifier(dwc->edev, EXTCON_USB_HOST,
++					   &dwc->edev_nb);
++		dwc->drd_extcon_registered = false;
++	}
++#else
++	if (dwc->otg_irq)
++		free_irq(dwc->otg_irq, dwc);
+ 	if (dwc->edev)
+ 		extcon_unregister_notifier(dwc->edev, EXTCON_USB_HOST,
+ 					   &dwc->edev_nb);
++#endif
+ 
+ 	cancel_work_sync(&dwc->drd_work);
++
++	if (dwc->role_sw) {
++		usb_role_switch_unregister(dwc->role_sw);
++		dwc->role_sw = NULL;
++	}
+ 
+ 	/* debug user might have changed role, clean based on current role */
+ 	switch (dwc->current_dr_role) {
+@@ -610,16 +692,24 @@
+ 		dwc3_event_buffers_cleanup(dwc);
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_OTG:
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++		if (dwc->drd_otg_initialized) {
++			dwc3_otg_exit(dwc);
++			spin_lock_irqsave(&dwc->lock, flags);
++			dwc->desired_otg_role = DWC3_OTG_ROLE_IDLE;
++			spin_unlock_irqrestore(&dwc->lock, flags);
++			dwc3_otg_update(dwc, 1);
++			dwc->drd_otg_initialized = false;
++		}
++#else
+ 		dwc3_otg_exit(dwc);
+ 		spin_lock_irqsave(&dwc->lock, flags);
+ 		dwc->desired_otg_role = DWC3_OTG_ROLE_IDLE;
+ 		spin_unlock_irqrestore(&dwc->lock, flags);
+ 		dwc3_otg_update(dwc, 1);
++#endif
+ 		break;
+ 	default:
+ 		break;
+ 	}
+-
+-	if (dwc->otg_irq)
+-		free_irq(dwc->otg_irq, dwc);
+-}
++}
+--- a/drivers/usb/dwc3/Kconfig
++++ b/drivers/usb/dwc3/Kconfig
+@@ -15,6 +15,18 @@
+ 
+ if USB_DWC3
+ 
++config QCOM_PMI8994_MAIN_CHARGE_COORD
++	bool "Experimental PMI8994 main-charge role coordination"
++	depends on USB_DWC3_DUAL_ROLE
++	depends on SPMI_MSM_PMIC_ARB=y
++	depends on REGULATOR_QCOM_PMI8994_OTG=y
++	default n
++	help
++	  Build the experimental DWC3 and PMI8994 role coordinator. This option
++	  defaults off; with it disabled, DWC3 role handling uses the original
++	  worker and does not link the charge coordination APIs.
++	  The main-charge write path remains hard-disabled in this candidate.
++
+ config USB_DWC3_ULPI
+ 	bool "Register ULPI PHY Interface"
+ 	depends on USB_ULPI_BUS=y || USB_ULPI_BUS=USB_DWC3
+--- a/drivers/regulator/qcom-pmi8994-otg.c
++++ b/drivers/regulator/qcom-pmi8994-otg.c
+@@ -13,6 +13,15 @@
+  */
+ 
+ #include <linux/delay.h>
++#ifdef CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD
++#include <linux/atomic.h>
++#include <linux/ktime.h>
++#include <linux/limits.h>
++#include <linux/list.h>
++#include <linux/rculist.h>
++#include <linux/spinlock.h>
++#define PMI8994_PARALLEL_MAX_AGE_NS	2000000000ULL
++#endif
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+@@ -30,7 +39,23 @@
+ #define OTG_TRIM6		0xf6
+ #define TR_ENB_SKIP		BIT(2)
+ 
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++/* This is a compile-time evidence gate, never a runtime control. */
++#define PMI8994_MAIN_BACKEND_EVIDENCE_VERIFIED 0
++enum pmi8994_main_applied {
++	PMI8994_MAIN_UNKNOWN,
++	PMI8994_MAIN_INHIBITED,
++	PMI8994_MAIN_ALLOWED,
++};
++
++static LIST_HEAD(pmi8994_otg_instances);
++static DEFINE_MUTEX(pmi8994_otg_instances_lock);
++#endif
++
+ struct pmi8994_otg {
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	struct device *dev;
++#endif
+ 	struct regmap *map;
+ 	u32 otg_base, bat_if_base;
+ 	/* Provider-wide sleepable transaction lock. Future CMD_CHG bit1
+@@ -38,7 +63,389 @@
+ 	struct mutex txn;
+ 	/* Non-NULL only for the verified SID2 PMIC-arbiter path below. */
+ 	struct spmi_device *sid2;
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	struct list_head coord_node;
++	raw_spinlock_t role_lock;
++	struct device *role_source;
++	atomic_t role_source_conflict;
++	u64 role_generation;
++	enum usb_role role;
++	bool role_known, role_request_valid;
++	bool role_exhausted;
++	u64 prepared_generation;
++	u64 confirmed_generation;
++	u64 consumed_generation;
++	u64 parallel_generation;
++	u64 parallel_sample_ts_ns;
++	bool parallel_known;
++	bool parallel_active;
++	u64 last_request_id;
++	enum pmi8994_main_applied applied;
++	/* Monotonic per-instance removal gate; protected by role_lock. */
++	bool role_quiescing;
++	bool dying;
++#endif
+ };
++
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD) && \
++	IS_BUILTIN(CONFIG_SPMI_MSM_PMIC_ARB) && \
++	IS_BUILTIN(CONFIG_REGULATOR_QCOM_PMI8994_OTG)
++static int pmi8994_role_update_one(struct pmi8994_otg *o,
++				   struct device *source, u64 generation,
++				   bool revoke)
++{
++	unsigned long flags;
++	bool source_conflict;
++	int ret = 0;
++
++	if (!source || !generation)
++		return -EINVAL;
++
++	raw_spin_lock_irqsave(&o->role_lock, flags);
++	if (o->role_quiescing) {
++		raw_spin_unlock_irqrestore(&o->role_lock, flags);
++		return -ESHUTDOWN;
++	}
++	if (!o->role_source)
++		o->role_source = get_device(source);
++	source_conflict = o->role_source != source;
++	if (source_conflict) {
++		atomic_set(&o->role_source_conflict, 1);
++		o->role_known = false;
++		o->role_request_valid = false;
++		o->prepared_generation = 0;
++		o->confirmed_generation = 0;
++		o->role = USB_ROLE_NONE;
++		o->parallel_known = false;
++		o->parallel_active = true;
++		o->applied = PMI8994_MAIN_UNKNOWN;
++		raw_spin_unlock_irqrestore(&o->role_lock, flags);
++		return -EXDEV;
++	}
++	if (generation < o->role_generation) {
++		raw_spin_unlock_irqrestore(&o->role_lock, flags);
++		return -ESTALE;
++	}
++	o->role_known = false;
++	o->prepared_generation = 0;
++	o->confirmed_generation = 0;
++	o->role = USB_ROLE_NONE;
++	o->parallel_known = false;
++	o->parallel_active = true;
++	o->applied = PMI8994_MAIN_UNKNOWN;
++	if (generation == U64_MAX) {
++		o->role_generation = U64_MAX;
++		o->role_request_valid = false;
++		o->role_exhausted = true;
++		ret = -EOVERFLOW;
++	} else if (generation > o->role_generation) {
++		o->role_generation = generation;
++		o->consumed_generation = 0;
++		o->role_request_valid = !revoke;
++	} else {
++		/* Repeated same-generation notifications can invalidate a token,
++		 * but can never reopen one already revoked or consumed. */
++		o->role_request_valid = false;
++	}
++	raw_spin_unlock_irqrestore(&o->role_lock, flags);
++	return ret;
++}
++
++static int pmi8994_role_pending_one(struct pmi8994_otg *o,
++				    struct device *source, u64 generation)
++{
++	return pmi8994_role_update_one(o, source, generation, false);
++}
++
++/* RCU-safe: called before DWC3 queues its asynchronous role worker. */
++void qcom_pmi8994_otg_role_pending(struct device *source, u64 generation)
++{
++	struct pmi8994_otg *o;
++
++	rcu_read_lock();
++	list_for_each_entry_rcu(o, &pmi8994_otg_instances, coord_node)
++		pmi8994_role_pending_one(o, source, generation);
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(qcom_pmi8994_otg_role_pending);
++
++void qcom_pmi8994_otg_role_revoke(struct device *source, u64 generation)
++{
++	struct pmi8994_otg *o;
++
++	rcu_read_lock();
++	list_for_each_entry_rcu(o, &pmi8994_otg_instances, coord_node)
++		pmi8994_role_update_one(o, source, generation, true);
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(qcom_pmi8994_otg_role_revoke);
++
++static struct pmi8994_otg *pmi8994_find_unique_provider(struct device *dev,
++								int *error)
++{
++	struct pmi8994_otg *o, *found = NULL;
++	unsigned int count = 0;
++
++	*error = -ENODEV;
++	mutex_lock(&pmi8994_otg_instances_lock);
++	list_for_each_entry(o, &pmi8994_otg_instances, coord_node) {
++		count++;
++		if (!dev || o->dev == dev)
++			found = o;
++	}
++	if (count != 1 || (dev && (!found || found->dev != dev))) {
++		*error = count > 1 ? -EXDEV : -ENODEV;
++		found = NULL;
++	}
++	if (found) {
++		int ret = mutex_lock_interruptible(&found->txn);
++
++		if (ret) {
++			found = NULL;
++			*error = ret;
++		}
++	}
++	mutex_unlock(&pmi8994_otg_instances_lock);
++	if (found)
++		*error = 0;
++	return found;
++}
++
++int qcom_pmi8994_otg_role_prepare(struct device *source, u64 generation)
++{
++	struct pmi8994_otg *o;
++	unsigned long flags;
++	int ret;
++
++	o = pmi8994_find_unique_provider(NULL, &ret);
++	if (!o)
++		return ret;
++	raw_spin_lock_irqsave(&o->role_lock, flags);
++	if (o->role_quiescing) {
++		raw_spin_unlock_irqrestore(&o->role_lock, flags);
++		mutex_unlock(&o->txn);
++		return -ESHUTDOWN;
++	}
++	if (o->role_source != source || o->role_generation != generation ||
++	    !o->role_request_valid ||
++	    o->role_exhausted || atomic_read(&o->role_source_conflict))
++		ret = -ESTALE;
++	else if (o->prepared_generation == generation ||
++		 o->confirmed_generation == generation ||
++		 o->consumed_generation == generation)
++		ret = -EALREADY;
++	else {
++		ret = 0;
++		o->prepared_generation = generation;
++		o->confirmed_generation = 0;
++	}
++	o->role_known = false;
++	o->applied = PMI8994_MAIN_UNKNOWN;
++	o->role = USB_ROLE_NONE;
++	raw_spin_unlock_irqrestore(&o->role_lock, flags);
++	mutex_unlock(&o->txn);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_pmi8994_otg_role_prepare);
++
++void qcom_pmi8994_otg_role_commit(struct device *source, u64 generation,
++				  enum usb_role role, bool initialized)
++{
++	struct pmi8994_otg *o;
++	unsigned long flags;
++	int ret;
++
++	o = pmi8994_find_unique_provider(NULL, &ret);
++	if (!o)
++		return;
++	raw_spin_lock_irqsave(&o->role_lock, flags);
++	if (o->role_quiescing) {
++		raw_spin_unlock_irqrestore(&o->role_lock, flags);
++		mutex_unlock(&o->txn);
++		return;
++	}
++	if (o->prepared_generation != generation) {
++		raw_spin_unlock_irqrestore(&o->role_lock, flags);
++		mutex_unlock(&o->txn);
++		return;
++	}
++	o->prepared_generation = 0;
++	o->consumed_generation = generation;
++	if (o->role_source == source && o->role_generation == generation &&
++	    o->role_request_valid &&
++	    !o->role_exhausted && !atomic_read(&o->role_source_conflict) &&
++	    initialized && (role == USB_ROLE_HOST || role == USB_ROLE_DEVICE)) {
++		o->role = role;
++		o->role_known = true;
++		o->confirmed_generation = generation;
++	} else {
++		o->role = USB_ROLE_NONE;
++		o->role_known = false;
++		o->confirmed_generation = 0;
++	}
++	raw_spin_unlock_irqrestore(&o->role_lock, flags);
++	mutex_unlock(&o->txn);
++}
++EXPORT_SYMBOL_GPL(qcom_pmi8994_otg_role_commit);
++
++/* Caller is serialized by o->txn; tests inject the compile-time gate only. */
++static int pmi8994_otg_main_apply_locked(struct pmi8994_otg *o,
++					 u64 role_generation, bool inhibit)
++{
++	struct qcom_pmi8994_main_result result = { 0 };
++	struct qcom_pmi8994_main_guard guard = {
++		.lock = &o->role_lock,
++		.role_quiescing = &o->role_quiescing,
++		.role_source = &o->role_source,
++		.role_generation = &o->role_generation,
++		.generation = role_generation,
++		.confirmed_generation = &o->confirmed_generation,
++		.role = &o->role,
++		.role_known = &o->role_known,
++		.role_request_valid = &o->role_request_valid,
++		.role_exhausted = &o->role_exhausted,
++		.parallel_known = &o->parallel_known,
++		.parallel_active = &o->parallel_active,
++		.source_conflict = &o->role_source_conflict,
++	};
++	unsigned long flags;
++	bool role_ok, parallel_fresh, parallel_ok, role_exhausted;
++	u64 now_ns;
++	int ret;
++
++	lockdep_assert_held(&o->txn);
++	if (!PMI8994_MAIN_BACKEND_EVIDENCE_VERIFIED)
++		return -EOPNOTSUPP;
++	if (!o->sid2 || atomic_read(&o->role_source_conflict))
++		return -EOPNOTSUPP;
++
++	raw_spin_lock_irqsave(&o->role_lock, flags);
++	guard.source = o->role_source;
++	role_exhausted = o->role_exhausted;
++	role_ok = !o->role_quiescing && o->role_known &&
++		o->role_request_valid &&
++		o->confirmed_generation == role_generation &&
++		o->role_generation == role_generation &&
++		o->role == USB_ROLE_DEVICE;
++	now_ns = ktime_get_ns();
++	parallel_fresh = o->parallel_known &&
++		(now_ns - o->parallel_sample_ts_ns) <= PMI8994_PARALLEL_MAX_AGE_NS;
++	parallel_ok = parallel_fresh && !o->parallel_active;
++	if (role_exhausted || !role_ok) {
++		raw_spin_unlock_irqrestore(&o->role_lock, flags);
++		return -EAGAIN;
++	}
++	/* Expired parallel samples are invalidated and require a fresh read. */
++	if (o->parallel_known && !parallel_fresh) {
++		o->parallel_known = false;
++		o->parallel_active = true;
++		o->applied = PMI8994_MAIN_UNKNOWN;
++		raw_spin_unlock_irqrestore(&o->role_lock, flags);
++		return -EAGAIN;
++	}
++	if (!parallel_ok) {
++		raw_spin_unlock_irqrestore(&o->role_lock, flags);
++		return -EBUSY;
++	}
++
++	/* The low-level helper rechecks the generation under role_lock while it
++	 * holds the arbiter lock, immediately around the actual byte write. */
++	o->applied = PMI8994_MAIN_UNKNOWN;
++	raw_spin_unlock_irqrestore(&o->role_lock, flags);
++	ret = qcom_pmi8994_main_charge_update(o->sid2, inhibit, &result, &guard);
++	raw_spin_lock_irqsave(&o->role_lock, flags);
++	if (ret) {
++		raw_spin_unlock_irqrestore(&o->role_lock, flags);
++		return ret;
++	}
++	if (!o->role_known || !o->role_request_valid ||
++	    o->role_generation != role_generation ||
++	    o->confirmed_generation != role_generation) {
++		o->applied = PMI8994_MAIN_UNKNOWN;
++		raw_spin_unlock_irqrestore(&o->role_lock, flags);
++		return result.write_attempted ? -ESTALE : -EAGAIN;
++	}
++	o->applied = inhibit ? PMI8994_MAIN_INHIBITED : PMI8994_MAIN_ALLOWED;
++	raw_spin_unlock_irqrestore(&o->role_lock, flags);
++	return ret;
++}
++
++int qcom_pmi8994_otg_main_request(struct device *otg_dev,
++				  u64 role_generation, u64 request_id,
++				  bool inhibit)
++{
++	struct pmi8994_otg *o;
++	int ret;
++
++	if (!PMI8994_MAIN_BACKEND_EVIDENCE_VERIFIED)
++		return -EOPNOTSUPP;
++	if (!otg_dev || !role_generation || !request_id)
++		return -EINVAL;
++
++	o = pmi8994_find_unique_provider(otg_dev, &ret);
++	if (!o)
++		return ret;
++	if (o->dying || !o->sid2) {
++		ret = -ENODEV;
++		goto out_txn;
++	}
++	if (request_id < o->last_request_id) {
++		ret = -ESTALE;
++		goto out_txn;
++	}
++	if (request_id == o->last_request_id) {
++		ret = -EALREADY;
++		goto out_txn;
++	}
++	o->last_request_id = request_id;
++	ret = pmi8994_otg_main_apply_locked(o, role_generation, inhibit);
++out_txn:
++	mutex_unlock(&o->txn);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_pmi8994_otg_main_request);
++
++int qcom_pmi8994_otg_parallel_sample(struct device *otg_dev,
++				     u64 sample_generation, bool active)
++{
++	struct pmi8994_otg *o;
++	unsigned long flags;
++	int ret;
++
++	if (!PMI8994_MAIN_BACKEND_EVIDENCE_VERIFIED)
++		return -EOPNOTSUPP;
++	if (!otg_dev || !sample_generation)
++		return -EINVAL;
++
++	o = pmi8994_find_unique_provider(otg_dev, &ret);
++	if (!o)
++		return ret;
++	if (o->dying || !o->sid2) {
++		ret = -ENODEV;
++		goto out_txn;
++	}
++
++	raw_spin_lock_irqsave(&o->role_lock, flags);
++	if (sample_generation < o->parallel_generation) {
++		ret = -ESTALE;
++	} else if (sample_generation == o->parallel_generation) {
++		ret = -EALREADY;
++	} else {
++		o->parallel_generation = sample_generation;
++		o->parallel_known = true;
++		o->parallel_active = active;
++		o->parallel_sample_ts_ns = ktime_get_ns();
++		if (active)
++			o->applied = PMI8994_MAIN_UNKNOWN;
++		ret = 0;
++	}
++	raw_spin_unlock_irqrestore(&o->role_lock, flags);
++out_txn:
++	mutex_unlock(&o->txn);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_pmi8994_otg_parallel_sample);
++#endif /* both providers built-in */
+ 
+ #if IS_BUILTIN(CONFIG_SPMI_MSM_PMIC_ARB) && \
+ 	IS_BUILTIN(CONFIG_REGULATOR_QCOM_PMI8994_OTG)
+@@ -143,6 +550,15 @@
+ 		return -ENODEV;
+ 
+ 	mutex_init(&o->txn);
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	raw_spin_lock_init(&o->role_lock);
++	INIT_LIST_HEAD(&o->coord_node);
++	o->role = USB_ROLE_NONE;
++	o->applied = PMI8994_MAIN_UNKNOWN;
++#endif
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	o->dev = dev;
++#endif
+ 
+ 	/* reg = <otg> <bat_if>: the charger's OTG and battery interface blocks */
+ 	ret = of_property_read_u32_index(dev->of_node, "reg", 0, &o->otg_base) ?:
+@@ -171,11 +587,14 @@
+ 				o->sid2 = NULL;
+ 				return ret;
+ 			}
++			dev_info(dev, "pmi8994-otg: sid2 protected path active (arbiter trim helper bound)\n");
+ 		} else {
+ 			spmi_device_put(sdev);
+ 		}
+ 	}
+ #endif
++	if (!o->sid2)
++		dev_info(dev, "pmi8994-otg: sid2 NULL fallback (unprotected regmap sequence)\n");
+ 
+ 	cfg.dev = dev;
+ 	cfg.driver_data = o;
+@@ -184,8 +603,91 @@
+ 						   &pmi8994_otg_desc);
+ 
+ 	rdev = devm_regulator_register(dev, &pmi8994_otg_desc, &cfg);
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	ret = PTR_ERR_OR_ZERO(rdev);
++	if (ret)
++		return ret;
++
++	platform_set_drvdata(pdev, o);
++#else
+ 	return PTR_ERR_OR_ZERO(rdev);
+-}
++#endif
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	if (o->sid2) {
++		struct pmi8994_otg *other;
++		unsigned long flags;
++
++		mutex_lock(&pmi8994_otg_instances_lock);
++		if (!list_empty(&pmi8994_otg_instances)) {
++			list_for_each_entry(other, &pmi8994_otg_instances,
++					    coord_node) {
++				raw_spin_lock_irqsave(&other->role_lock, flags);
++				other->role_known = false;
++				other->role_request_valid = false;
++				other->parallel_known = false;
++				other->applied = PMI8994_MAIN_UNKNOWN;
++				atomic_set(&other->role_source_conflict, 1);
++				raw_spin_unlock_irqrestore(&other->role_lock, flags);
++			}
++		}
++		list_add_tail_rcu(&o->coord_node, &pmi8994_otg_instances);
++		mutex_unlock(&pmi8994_otg_instances_lock);
++	}
++	return 0;
++#endif
++}
++
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++static void pmi8994_otg_remove(struct platform_device *pdev)
++{
++	struct pmi8994_otg *o = platform_get_drvdata(pdev);
++	struct pmi8994_otg *other;
++	struct device *role_source;
++	unsigned long flags;
++
++	if (!o)
++		return;
++	mutex_lock(&pmi8994_otg_instances_lock);
++	/* Close old-instance eligibility before unlink becomes observable. */
++	raw_spin_lock_irqsave(&o->role_lock, flags);
++	o->role_quiescing = true;
++	o->role_known = false;
++	o->role_request_valid = false;
++	o->prepared_generation = 0;
++	o->confirmed_generation = 0;
++	o->role = USB_ROLE_NONE;
++	o->parallel_known = false;
++	o->parallel_active = true;
++	o->applied = PMI8994_MAIN_UNKNOWN;
++	raw_spin_unlock_irqrestore(&o->role_lock, flags);
++	if (!list_empty(&o->coord_node))
++		list_del_rcu(&o->coord_node);
++	mutex_lock(&o->txn);
++	o->dying = true;
++	raw_spin_lock_irqsave(&o->role_lock, flags);
++	o->role_known = false;
++	o->role_request_valid = false;
++	o->role = USB_ROLE_NONE;
++	o->parallel_known = false;
++	o->applied = PMI8994_MAIN_UNKNOWN;
++	raw_spin_unlock_irqrestore(&o->role_lock, flags);
++	mutex_unlock(&o->txn);
++	list_for_each_entry(other, &pmi8994_otg_instances, coord_node) {
++		raw_spin_lock_irqsave(&other->role_lock, flags);
++		other->role_known = false;
++		other->role_request_valid = false;
++		other->parallel_known = false;
++		other->applied = PMI8994_MAIN_UNKNOWN;
++		atomic_set(&other->role_source_conflict, 1);
++		raw_spin_unlock_irqrestore(&other->role_lock, flags);
++	}
++	mutex_unlock(&pmi8994_otg_instances_lock);
++	synchronize_rcu();
++	role_source = xchg(&o->role_source, NULL);
++	if (role_source)
++		put_device(role_source);
++}
++#endif
+ 
+ static const struct of_device_id pmi8994_otg_match[] = {
+ 	{ .compatible = "qcom,pmi8994-otg-vbus" },
+@@ -195,6 +697,9 @@
+ 
+ static struct platform_driver pmi8994_otg_driver = {
+ 	.probe = pmi8994_otg_probe,
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++	.remove = pmi8994_otg_remove,
++#endif
+ 	.driver = {
+ 		.name = "qcom-pmi8994-otg",
+ 		.of_match_table = pmi8994_otg_match,
+--- a/drivers/spmi/spmi-pmic-arb.c
++++ b/drivers/spmi/spmi-pmic-arb.c
+@@ -640,6 +640,158 @@
+ 	raw_spin_unlock_irqrestore(&bus->lock, flags);
+ 	return ret;
+ }
++
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD)
++/*
++ * Read CFG2 and CMD_CHG, then update CMD bit1 and verify the result while the
++ * same controller raw lock excludes its IRQ/regmap traffic. This protects the
++ * read-modify-write window only against this controller, not another SPMI
++ * master, firmware, or a separate arbiter.
++ *
++ * CFG2[7:6] command-mode polarity (LK pm_smbchg_chgr.h:703-731):
++ *   00 (e.g. bullhead boot CFG2=0x12): command source, active-HIGH
++ *      (allow = BIT(1), inhibit = 0; matches S6 cmd/sts 0x02/0x85 <-> 0x00/0x80)
++ *   01 (Lineage qpnp-smbcharger.c hw_init): command source, active-LOW
++ *      (allow = 0, inhibit = BIT(1))
++ *   10 / 11 (bit7=1): pin-controlled enable -> -EOPNOTSUPP
++ */
++#define PMI8994_MAIN_CHARGE_WRITE_EVIDENCE_VERIFIED 0
++static int qcom_pmi8994_main_target_bit1(u8 cfg2, bool inhibit,
++					 bool *target_bit1)
++{
++	u8 mode = cfg2 & (BIT(7) | BIT(6));
++
++	if (mode == 0) {
++		*target_bit1 = !inhibit;
++		return 0;
++	}
++	if (mode == BIT(6)) {
++		*target_bit1 = inhibit;
++		return 0;
++	}
++	return -EOPNOTSUPP;
++}
++
++static bool qcom_pmi8994_main_guard_valid(struct qcom_pmi8994_main_guard *guard)
++{
++	return guard && guard->source && guard->role_source &&
++		guard->role_generation &&
++		guard->confirmed_generation && guard->role && guard->role_known &&
++		guard->role_request_valid && guard->role_exhausted &&
++		guard->parallel_known && guard->parallel_active &&
++		guard->role_quiescing && !*guard->role_quiescing &&
++		guard->source_conflict &&
++		*guard->role_source == guard->source &&
++		*guard->role_known && *guard->role_request_valid &&
++		!*guard->role_exhausted && *guard->parallel_known &&
++		!*guard->parallel_active &&
++		!atomic_read(guard->source_conflict) &&
++		*guard->role_generation == guard->generation &&
++		*guard->confirmed_generation == guard->generation &&
++		*guard->role == USB_ROLE_DEVICE;
++}
++
++int qcom_pmi8994_main_charge_update(struct spmi_device *sdev, bool inhibit,
++				    struct qcom_pmi8994_main_result *result,
++				    struct qcom_pmi8994_main_guard *guard)
++{
++	struct spmi_controller *ctrl;
++	struct spmi_pmic_arb_bus *bus;
++	const u16 cfg2_addr = 0x10fc, cmd_addr = 0x1242;
++	const u8 sid = sdev ? sdev->usid : 0;
++	u32 c_cfg, o_cfg, c_cmd, o_cmd, c_write, o_write;
++	unsigned long flags;
++	u8 cfg2, cfg2_after, old, val, after;
++	bool target_bit1;
++	int ret;
++
++	/* Lowest write boundary stays permanently closed in this candidate.
++	 * The host harness may substitute 1 in its temporary translation unit. */
++	if (!PMI8994_MAIN_CHARGE_WRITE_EVIDENCE_VERIFIED)
++		return -EOPNOTSUPP;
++	if (!result || !guard || !qcom_pmi8994_has_otg_trim(sdev))
++		return -EXDEV;
++	memset(result, 0, sizeof(*result));
++	ctrl = sdev->ctrl;
++	bus = spmi_controller_get_drvdata(ctrl);
++	if (!bus)
++		return -ENODEV;
++
++	ret = pmic_arb_fmt_read_cmd(bus, SPMI_CMD_EXT_READL, sid, cfg2_addr, 1,
++				    &c_cfg, &o_cfg);
++	if (ret)
++		return ret;
++	ret = pmic_arb_fmt_read_cmd(bus, SPMI_CMD_EXT_READL, sid, cmd_addr, 1,
++				    &c_cmd, &o_cmd);
++	if (ret)
++		return ret;
++	ret = pmic_arb_fmt_write_cmd(bus, SPMI_CMD_EXT_WRITEL, sid, cmd_addr, 1,
++				     &c_write, &o_write);
++	if (ret)
++		return ret;
++
++	raw_spin_lock_irqsave(&bus->lock, flags);
++	ret = pmic_arb_read_cmd_unlocked(ctrl, c_cfg, o_cfg, sid, cfg2_addr,
++					 &cfg2, 1);
++	if (ret)
++		goto out;
++	result->cfg2 = cfg2;
++	result->state_observed = true;
++	ret = qcom_pmi8994_main_target_bit1(cfg2, inhibit, &target_bit1);
++	if (ret)
++		goto out;
++
++	ret = pmic_arb_read_cmd_unlocked(ctrl, c_cmd, o_cmd, sid, cmd_addr,
++					 &old, 1);
++	if (ret)
++		goto out;
++	result->cmd_before = old;
++	if (old & BIT(0)) {
++		ret = -EBUSY;
++		goto out;
++	}
++	val = (old & ~BIT(1)) | (target_bit1 ? BIT(1) : 0);
++	if (val != old) {
++		unsigned long role_flags;
++
++		/* The final revoke/write boundary is nested arbiter -> role lock.
++		 * Pending takes only role lock and never waits for the arbiter, so a
++		 * revoke ordered first prevents the byte write; one ordered later waits
++		 * only for this single bounded command, not read/format/readback. */
++		raw_spin_lock_irqsave(guard->lock, role_flags);
++		if (!qcom_pmi8994_main_guard_valid(guard)) {
++			raw_spin_unlock_irqrestore(guard->lock, role_flags);
++			ret = -ESTALE;
++			goto out;
++		}
++		result->write_attempted = true;
++		ret = pmic_arb_write_cmd_unlocked(ctrl, c_write, o_write, sid,
++						  cmd_addr, &val, 1);
++		raw_spin_unlock_irqrestore(guard->lock, role_flags);
++		if (ret)
++			goto out;
++	}
++
++	ret = pmic_arb_read_cmd_unlocked(ctrl, c_cmd, o_cmd, sid, cmd_addr,
++					 &after, 1);
++	if (ret)
++		goto out;
++	result->cmd_after = after;
++	ret = pmic_arb_read_cmd_unlocked(ctrl, c_cfg, o_cfg, sid, cfg2_addr,
++					 &cfg2_after, 1);
++	if (ret)
++		goto out;
++	result->cfg2_after = cfg2_after;
++	result->cfg2_after_observed = true;
++	if ((cfg2_after & (BIT(7) | BIT(6))) != (cfg2 & (BIT(7) | BIT(6))) ||
++	    (after & ~BIT(1)) != (old & ~BIT(1)) ||
++	    (after & BIT(1)) != (val & BIT(1)))
++		ret = -EIO;
++out:
++	raw_spin_unlock_irqrestore(&bus->lock, flags);
++	return ret;
++}
++#endif
+ #endif
+ 
+ enum qpnpint_regs {
+--- a/include/soc/qcom/qcom-spmi-pmic.h
++++ b/include/soc/qcom/qcom-spmi-pmic.h
+@@ -7,6 +7,13 @@
+ #define __QCOM_SPMI_PMIC_H__
+ 
+ #include <linux/device.h>
++#ifdef CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD
++#include <linux/atomic.h>
++#include <linux/errno.h>
++#include <linux/spinlock.h>
++#include <linux/types.h>
++#include <linux/usb/role.h>
++#endif
+ 
+ #define COMMON_SUBTYPE		0x00
+ #define PM8941_SUBTYPE		0x01
+@@ -67,6 +74,130 @@
+ bool qcom_pmi8994_has_otg_trim(struct spmi_device *sdev);
+ int qcom_pmi8994_otg_trim(struct spmi_device *sdev, bool skip_disabled);
+ 
++#ifdef CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD
++struct qcom_pmi8994_role_cookie {
++	struct device *source;
++	void *provider;
++	u64 generation;
++	bool held;
++};
++
++struct qcom_pmi8994_main_result {
++	u8 cfg2;
++	u8 cfg2_after;
++	u8 cmd_before;
++	u8 cmd_after;
++	bool state_observed;
++	bool cfg2_after_observed;
++	bool write_attempted;
++};
++
++/* The arbiter holds this guard across one write-command call under its
++ * raw lock. That call can include internal status polling; final CMD_CHG readback
++ * occurs later outside role_lock. No wall-clock bound is asserted. */
++struct qcom_pmi8994_main_guard {
++	raw_spinlock_t *lock;
++	bool *role_quiescing;
++	struct device *source;
++	struct device **role_source;
++	u64 *role_generation;
++	u64 generation;
++	u64 *prepared_generation;
++	u64 *confirmed_generation;
++	enum usb_role *role;
++	bool *role_known;
++	bool *role_request_valid;
++	bool *role_exhausted;
++	bool *parallel_known;
++	bool *parallel_active;
++	atomic_t *source_conflict;
++};
++
++#if IS_ENABLED(CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD) && \
++	IS_BUILTIN(CONFIG_SPMI_MSM_PMIC_ARB) && \
++	IS_BUILTIN(CONFIG_REGULATOR_QCOM_PMI8994_OTG)
++int qcom_pmi8994_main_charge_update(struct spmi_device *sdev, bool inhibit,
++				    struct qcom_pmi8994_main_result *result,
++				    struct qcom_pmi8994_main_guard *guard);
++void qcom_pmi8994_otg_role_pending(struct device *source, u64 generation);
++void qcom_pmi8994_otg_role_revoke(struct device *source, u64 generation);
++int qcom_pmi8994_otg_role_prepare(struct device *source, u64 generation);
++void qcom_pmi8994_otg_role_commit(struct device *source, u64 generation,
++				  enum usb_role role, bool initialized);
++int qcom_pmi8994_otg_main_request(struct device *otg_dev,
++				  u64 role_generation, u64 request_id,
++				  bool inhibit);
++int qcom_pmi8994_otg_parallel_sample(struct device *otg_dev,
++				     u64 sample_generation, bool active);
++#else
++static inline int
++qcom_pmi8994_main_charge_update(struct spmi_device *sdev, bool inhibit,
++				struct qcom_pmi8994_main_result *result,
++				struct qcom_pmi8994_main_guard *guard)
++{
++	(void)sdev;
++	(void)inhibit;
++	(void)result;
++	(void)guard;
++	return -EOPNOTSUPP;
++}
++
++static inline void qcom_pmi8994_otg_role_pending(struct device *source,
++						 u64 generation)
++{
++	(void)source;
++	(void)generation;
++}
++
++static inline void qcom_pmi8994_otg_role_revoke(struct device *source,
++						u64 generation)
++{
++	(void)source;
++	(void)generation;
++}
++
++static inline int qcom_pmi8994_otg_role_prepare(struct device *source,
++						u64 generation)
++{
++	(void)source;
++	(void)generation;
++	return -EOPNOTSUPP;
++}
++
++static inline void
++qcom_pmi8994_otg_role_commit(struct device *source, u64 generation,
++			     enum usb_role role, bool initialized)
++{
++	(void)source;
++	(void)generation;
++	(void)role;
++	(void)initialized;
++}
++
++static inline int qcom_pmi8994_otg_main_request(struct device *otg_dev,
++						u64 role_generation,
++						u64 request_id,
++						bool inhibit)
++{
++	(void)otg_dev;
++	(void)role_generation;
++	(void)request_id;
++	(void)inhibit;
++	return -EOPNOTSUPP;
++}
++
++static inline int qcom_pmi8994_otg_parallel_sample(struct device *otg_dev,
++						   u64 sample_generation,
++						   bool active)
++{
++	(void)otg_dev;
++	(void)sample_generation;
++	(void)active;
++	return -EOPNOTSUPP;
++}
++#endif
++#endif /* CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD */
++
+ struct qcom_spmi_pmic {
+ 	unsigned int type;
+ 	unsigned int subtype;

@@ -1,0 +1,338 @@
+--- a/drivers/usb/misc/fusb301.c
++++ b/drivers/usb/misc/fusb301.c
+@@ -19,6 +19,7 @@
+ #include <linux/i2c.h>
+ #include <linux/interrupt.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/usb/role.h>
+@@ -54,10 +55,28 @@
+ 	struct i2c_client *client;
+ 	struct regulator *vbus;
+ 	struct usb_role_switch *role_sw;
+-	bool vbus_on;
++	struct mutex lock;	/* initial reconciliation and threaded IRQ */
++	bool stopping;
++	bool vbus_vote;		/* successful consumer enable, not a pin level */
++	bool vbus_off_failed;	/* event-path disable failed; retry only on remove */
++	bool faulted;		/* sticky for this binding */
+ 	enum usb_role role;
+ };
+ 
++/*
++ * Boot-scoped port fault latch: built-in driver state, no pointers, never
++ * cleared by unbind/rebind; only a reboot starts a new boot. A port fault
++ * therefore refuses new VBUS enable/HOST requests on later bindings too.
++ */
++static bool fusb301_boot_fault;
++
++static void fusb301_mark_fault(struct fusb301 *f)
++{
++	f->faulted = true;
++	fusb301_boot_fault = true;
++	usb_role_switch_latch_fault(f->role_sw);
++}
++
+ static int fusb301_read(struct fusb301 *f, u8 reg)
+ {
+ 	return i2c_smbus_read_byte_data(f->client, reg);
+@@ -68,71 +87,161 @@
+ 	return i2c_smbus_write_byte_data(f->client, reg, val);
+ }
+ 
+-static void fusb301_set_vbus(struct fusb301 *f, bool on)
++/* A failed provider transaction may already have changed the hardware. */
++static int fusb301_set_vbus(struct fusb301 *f, bool on)
+ {
+ 	int ret;
+ 
+-	if (!f->vbus || on == f->vbus_on)
+-		return;
++	if (on && (f->faulted || fusb301_boot_fault ||
++		   usb_role_switch_fault_latched(f->role_sw)))
++		return -EIO;
++	if (on == f->vbus_vote)
++		return 0;
++	if (!f->vbus)
++		return -ENODEV;
++
+ 	ret = on ? regulator_enable(f->vbus) : regulator_disable(f->vbus);
+ 	if (ret) {
+-		dev_err(&f->client->dev, "VBUS %s: %d\n", on ? "on" : "off", ret);
+-		return;
+-	}
+-	f->vbus_on = on;
+-	dev_info(&f->client->dev, "VBUS %s\n", on ? "on" : "off");
+-}
+-
+-static void fusb301_set_role(struct fusb301 *f, enum usb_role role)
+-{
++		if (!on)
++			f->vbus_off_failed = true;
++		fusb301_mark_fault(f);
++		dev_err(&f->client->dev, "VBUS %s failed: %d, state unknown, vote=%d\n",
++			on ? "enable" : "disable", ret, f->vbus_vote);
++		return ret;
++	}
++	f->vbus_vote = on;
++	if (!on)
++		f->vbus_off_failed = false;
++	return 0;
++}
++
++static int fusb301_set_role(struct fusb301 *f, enum usb_role role)
++{
++	int ret;
++
++	if (role == USB_ROLE_HOST &&
++	    (f->faulted || fusb301_boot_fault ||
++	     usb_role_switch_fault_latched(f->role_sw)))
++		return -EIO;
+ 	if (role == f->role)
+-		return;
+-	if (usb_role_switch_set_role(f->role_sw, role))
+-		return;
++		return 0;
++	ret = usb_role_switch_set_role(f->role_sw, role);
++	if (ret)
++		return ret;
+ 	f->role = role;
+ 	dev_info(&f->client->dev, "USB role: %s\n", usb_role_string(role));
+-}
+-
+-/* bring the port in line with what the chip reports now */
+-static void fusb301_update(struct fusb301 *f)
+-{
+-	int status = fusb301_read(f, REG_STATUS);
+-	int type = fusb301_read(f, REG_TYPE);
+-
+-	if (status < 0 || type < 0)
+-		return;
+-
+-	if (!(status & STATUS_ATTACH)) {
+-		fusb301_set_vbus(f, false);
+-		fusb301_set_role(f, USB_ROLE_DEVICE);
+-		return;
+-	}
+-
+-	if (type & TYPE_SNK) {
+-		/* never drive VBUS against another source */
+-		if (status & STATUS_VBUS_OK && !f->vbus_on) {
+-			dev_warn(&f->client->dev, "sink attached but VBUS present\n");
+-			return;
++	return 0;
++}
++
++/*
++ * Best-effort quiesce once a fault is latched: drop any held VBUS vote and
++ * request DEVICE independently of the regulator result. The DEVICE request
++ * bypasses the local f->role cache and always goes to the role switch core:
++ * an external HOST change (debugfs mode or OTG ID) does not update f->role,
++ * so a cached DEVICE must not skip revocation. Core->callback->worker is a
++ * cheap no-op when the controller is already DEVICE. The request returns 0
++ * once the controller queues its role work; actual hardware quiesce is
++ * asynchronous and confirmed only by the controller. Failures are reported
++ * and never retried from the event path; remove tries once more.
++ */
++static void fusb301_quiesce(struct fusb301 *f, const char *why,
++			    bool force_vbus_retry)
++{
++	int ret;
++
++	if (f->vbus_vote && (force_vbus_retry || !f->vbus_off_failed)) {
++		ret = fusb301_set_vbus(f, false);
++		if (ret)
++			dev_err(&f->client->dev,
++				"quiesce (%s): VBUS off failed: %d, vote retained\n",
++				why, ret);
++	}
++	ret = usb_role_switch_set_role(f->role_sw, USB_ROLE_DEVICE);
++	if (ret) {
++		dev_err(&f->client->dev,
++			"quiesce (%s): DEVICE role request failed: %d, cached role %s\n",
++			why, ret, usb_role_string(f->role));
++	} else {
++		f->role = USB_ROLE_DEVICE;
++		dev_info(&f->client->dev, "USB role: %s\n",
++			 usb_role_string(USB_ROLE_DEVICE));
++	}
++}
++
++/* A detach does not depend on a successful TYPE read. */
++static int fusb301_update(struct fusb301 *f)
++{
++	int status, type, ret;
++	bool host = false;
++
++	status = fusb301_read(f, REG_STATUS);
++	if (status < 0)
++		return status;
++	if (status & STATUS_ATTACH) {
++		type = fusb301_read(f, REG_TYPE);
++		if (type < 0)
++			return type;
++		switch (type & (TYPE_SNK | TYPE_SRC)) {
++		case TYPE_SNK:
++			if ((status & STATUS_VBUS_OK) && !f->vbus_vote) {
++				dev_warn(&f->client->dev, "sink attached but VBUS present\n");
++				return 0;
++			}
++			host = true;
++			break;
++		case TYPE_SRC:
++			break;
++		default:
++			/* Accessories are unsupported. Never start sourcing here. */
++			return f->vbus_vote ? -EPROTO : 0;
+ 		}
+-		dev_info(&f->client->dev, "sink attached: host\n");
+-		fusb301_set_vbus(f, true);
+-		fusb301_set_role(f, USB_ROLE_HOST);
+-	} else if (type & TYPE_SRC) {
+-		dev_info(&f->client->dev, "source attached: device\n");
+-		fusb301_set_vbus(f, false);
+-		fusb301_set_role(f, USB_ROLE_DEVICE);
+-	}
++	}
++
++	ret = fusb301_set_vbus(f, host);
++	if (ret)
++		return ret;
++	return fusb301_set_role(f, host ? USB_ROLE_HOST : USB_ROLE_DEVICE);
++}
++
++static int fusb301_reconcile(struct fusb301 *f, bool initial)
++{
++	int ret;
++
++	lockdep_assert_held(&f->lock);
++	if (f->stopping)
++		return 0;
++	ret = fusb301_read(f, REG_INT); /* read clears */
++	if (f->faulted)
++		return 0;
++	if (ret >= 0) {
++		if (!initial && !(ret & (INT_ATTACH | INT_DETACH)))
++			return 0;
++		ret = fusb301_update(f);
++	}
++	if (!ret)
++		return 0;
++	/* Nothing to balance and no failed regulator call. */
++	if (initial && !f->vbus_vote && !f->faulted)
++		return ret;
++
++	/*
++	 * I2C or role fault: latch and quiesce once. Never retry a failed
++	 * regulator transaction from the event path or fabricate a vote.
++	 */
++	fusb301_mark_fault(f);
++	fusb301_quiesce(f, "reconcile", false);
++	dev_err(&f->client->dev, "port fault latched: %d, vote=%d role=%s\n",
++		ret, f->vbus_vote, usb_role_string(f->role));
++	return 0;
+ }
+ 
+ static irqreturn_t fusb301_irq(int irq, void *data)
+ {
+ 	struct fusb301 *f = data;
+-	int ints = fusb301_read(f, REG_INT);	/* read clears */
+-
+-	if (ints < 0)
+-		return IRQ_NONE;
+-	if (ints & (INT_ATTACH | INT_DETACH))
+-		fusb301_update(f);
++
++	mutex_lock(&f->lock);
++	fusb301_reconcile(f, false);
++	mutex_unlock(&f->lock);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -146,7 +255,10 @@
+ 	if (!f)
+ 		return -ENOMEM;
+ 	f->client = client;
++	mutex_init(&f->lock);
+ 	f->role = USB_ROLE_NONE;
++	/* A new binding never clears a boot-scoped port fault. */
++	f->faulted = fusb301_boot_fault;
+ 
+ 	id = fusb301_read(f, REG_DEVICEID);
+ 	if (id < 0)
+@@ -163,6 +275,9 @@
+ 	if (IS_ERR_OR_NULL(f->role_sw))
+ 		return dev_err_probe(dev, f->role_sw ? PTR_ERR(f->role_sw) : -EPROBE_DEFER,
+ 				     "USB role switch\n");
++	/* The controller switch outlives this binding; inherit its latch. */
++	if (usb_role_switch_fault_latched(f->role_sw))
++		f->faulted = true;
+ 
+ 	mode = fusb301_read(f, REG_MODES);
+ 	ctl = fusb301_read(f, REG_CONTROL);
+@@ -186,15 +301,31 @@
+ 			goto err;
+ 	}
+ 
+-	fusb301_read(f, REG_INT);
+-	fusb301_update(f);
+-
++	/* Request first: no role or regulator operation on IRQ setup failure. */
++	i2c_set_clientdata(client, f);
+ 	ret = devm_request_threaded_irq(dev, client->irq, NULL, fusb301_irq,
+-					IRQF_ONESHOT, "fusb301", f);
++					IRQF_ONESHOT | IRQF_NO_AUTOEN, "fusb301", f);
++	if (ret) {
++		i2c_set_clientdata(client, NULL);
++		goto err;
++	}
++
++	/*
++	 * Arm before clearing INT. A queued thread must wait for the full
++	 * initial sample. Keep a faulted port bound so probe retries cannot
++	 * issue another enable or silently discard a live vote.
++	 */
++	mutex_lock(&f->lock);
++	enable_irq(client->irq);
++	ret = fusb301_reconcile(f, true);
+ 	if (ret)
++		f->stopping = true;
++	mutex_unlock(&f->lock);
++	if (ret) {
++		devm_free_irq(dev, client->irq, f);
++		i2c_set_clientdata(client, NULL);
+ 		goto err;
+-
+-	i2c_set_clientdata(client, f);
++	}
+ 	return 0;
+ err:
+ 	usb_role_switch_put(f->role_sw);
+@@ -205,8 +336,24 @@
+ {
+ 	struct fusb301 *f = i2c_get_clientdata(client);
+ 
+-	fusb301_set_vbus(f, false);
++	mutex_lock(&f->lock);
++	f->stopping = true;
++	mutex_unlock(&f->lock);
++	/* Wait for the thread outside its mutex, before dropping resources. */
++	devm_free_irq(&client->dev, client->irq, f);
++	/*
++	 * Preserve the final consumer balance attempt even after a fault,
++	 * and independently request DEVICE if the cached role is not already
++	 * DEVICE. A failed enable gave us no vote. Neither case proves VBUS
++	 * low or that an asynchronous role request was committed.
++	 */
++	fusb301_quiesce(f, "remove", true);
++	if (f->faulted)
++		dev_err(&client->dev,
++			"unbind with unresolved port fault, vote=%d role=%s\n",
++			f->vbus_vote, usb_role_string(f->role));
+ 	usb_role_switch_put(f->role_sw);
++	i2c_set_clientdata(client, NULL);
+ }
+ 
+ static const struct of_device_id fusb301_match[] = {

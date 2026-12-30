@@ -1,0 +1,239 @@
+--- a/drivers/regulator/qcom-pmi8994-otg.c
++++ b/drivers/regulator/qcom-pmi8994-otg.c
+@@ -14,11 +14,14 @@
+ 
+ #include <linux/delay.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/driver.h>
+ #include <linux/regulator/of_regulator.h>
++#include <linux/spmi.h>
++#include <soc/qcom/qcom-spmi-pmic.h>
+ 
+ #define CMD_CHG_REG		0x42
+ #define OTG_EN			BIT(0)
+@@ -30,11 +33,36 @@
+ struct pmi8994_otg {
+ 	struct regmap *map;
+ 	u32 otg_base, bat_if_base;
++	/* Provider-wide sleepable transaction lock. Future CMD_CHG bit1
++	 * arbitration must live in this provider and take this same lock. */
++	struct mutex txn;
++	/* Non-NULL only for the verified SID2 PMIC-arbiter path below. */
++	struct spmi_device *sid2;
+ };
+ 
++#if IS_BUILTIN(CONFIG_SPMI_MSM_PMIC_ARB) && \
++	IS_BUILTIN(CONFIG_REGULATOR_QCOM_PMI8994_OTG)
++static void pmi8994_otg_put_sid2(void *data)
++{
++	spmi_device_put(data);
++}
++#endif
++
+ static int pmi8994_otg_pulse_skip(struct pmi8994_otg *o, bool disable)
+ {
+-	int ret = regmap_write(o->map, o->otg_base + SEC_ACCESS, SEC_ACCESS_VALUE);
++	int ret;
++
++	lockdep_assert_held(&o->txn);
++#if IS_BUILTIN(CONFIG_SPMI_MSM_PMIC_ARB) && \
++	IS_BUILTIN(CONFIG_REGULATOR_QCOM_PMI8994_OTG)
++	if (o->sid2)
++		return qcom_pmi8994_otg_trim(o->sid2, disable);
++#endif
++	/* Compatibility fallback: preserve the historical regmap sequence
++	 * when topology/controller/configuration does not match. It is NOT
++	 * protected against arbiter IRQ traffic between these operations and
++	 * is not eligible for any future experimental main-charge control. */
++	ret = regmap_write(o->map, o->otg_base + SEC_ACCESS, SEC_ACCESS_VALUE);
+ 
+ 	return ret ?: regmap_update_bits(o->map, o->otg_base + OTG_TRIM6,
+ 					 TR_ENB_SKIP, disable ? TR_ENB_SKIP : 0);
+@@ -43,23 +71,35 @@
+ static int pmi8994_otg_enable(struct regulator_dev *rdev)
+ {
+ 	struct pmi8994_otg *o = rdev_get_drvdata(rdev);
+-	int ret = pmi8994_otg_pulse_skip(o, true);
++	int ret;
+ 
++	mutex_lock(&o->txn);
++	ret = pmi8994_otg_pulse_skip(o, true);
+ 	if (ret)
+-		return ret;
++		goto out;
+ 	/* make sure pulse skipping is really off */
+ 	msleep(20);
+-	return regmap_update_bits(o->map, o->bat_if_base + CMD_CHG_REG,
+-				  OTG_EN, OTG_EN);
++	ret = regmap_update_bits(o->map, o->bat_if_base + CMD_CHG_REG,
++				 OTG_EN, OTG_EN);
++out:
++	mutex_unlock(&o->txn);
++	return ret;
+ }
+ 
+ static int pmi8994_otg_disable(struct regulator_dev *rdev)
+ {
+ 	struct pmi8994_otg *o = rdev_get_drvdata(rdev);
+-	int ret = regmap_update_bits(o->map, o->bat_if_base + CMD_CHG_REG,
+-				     OTG_EN, 0);
++	int ret;
+ 
+-	return ret ?: pmi8994_otg_pulse_skip(o, false);
++	mutex_lock(&o->txn);
++	/* Always attempt VBUS-off first, independent of diagnostic or trim
++	 * state. Preserve the original error/ordering behavior. */
++	ret = regmap_update_bits(o->map, o->bat_if_base + CMD_CHG_REG,
++				 OTG_EN, 0);
++	if (!ret)
++		ret = pmi8994_otg_pulse_skip(o, false);
++	mutex_unlock(&o->txn);
++	return ret;
+ }
+ 
+ static int pmi8994_otg_is_enabled(struct regulator_dev *rdev)
+@@ -102,12 +142,41 @@
+ 	if (!o->map)
+ 		return -ENODEV;
+ 
++	mutex_init(&o->txn);
++
+ 	/* reg = <otg> <bat_if>: the charger's OTG and battery interface blocks */
+ 	ret = of_property_read_u32_index(dev->of_node, "reg", 0, &o->otg_base) ?:
+ 	      of_property_read_u32_index(dev->of_node, "reg", 1, &o->bat_if_base);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "reg\n");
+ 
++#if IS_BUILTIN(CONFIG_SPMI_MSM_PMIC_ARB) && \
++	IS_BUILTIN(CONFIG_REGULATOR_QCOM_PMI8994_OTG)
++	/* Select the protected helper only for this exact provider/map and
++	 * SID2 on the Qualcomm PMIC arbiter. Any mismatch keeps the historic
++	 * OTG behavior, but fails the future experimental-control precondition. */
++	if (o->otg_base == 0x1100 && o->bat_if_base == 0x1200 &&
++	    regmap_get_device(o->map) == dev->parent && dev->parent->of_node &&
++	    of_device_is_compatible(dev->parent->of_node,
++				    "qcom,pmi8994")) {
++		struct spmi_device *sdev;
++
++		sdev = spmi_find_device_by_of_node(dev->parent->of_node);
++		if (sdev && &sdev->dev == dev->parent &&
++		    qcom_pmi8994_has_otg_trim(sdev)) {
++			o->sid2 = sdev;
++			ret = devm_add_action_or_reset(dev, pmi8994_otg_put_sid2,
++						       sdev);
++			if (ret) {
++				o->sid2 = NULL;
++				return ret;
++			}
++		} else {
++			spmi_device_put(sdev);
++		}
++	}
++#endif
++
+ 	cfg.dev = dev;
+ 	cfg.driver_data = o;
+ 	cfg.of_node = dev->of_node;
+--- a/drivers/spmi/spmi-pmic-arb.c
++++ b/drivers/spmi/spmi-pmic-arb.c
+@@ -18,6 +18,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+ #include <linux/spmi.h>
++#include <soc/qcom/qcom-spmi-pmic.h>
+ 
+ /* PMIC Arbiter configuration registers */
+ #define PMIC_ARB_VERSION		0x0000
+@@ -577,6 +578,70 @@
+ 	return rc;
+ }
+ 
++#if IS_BUILTIN(CONFIG_SPMI_MSM_PMIC_ARB) && \
++	IS_BUILTIN(CONFIG_REGULATOR_QCOM_PMI8994_OTG)
++bool qcom_pmi8994_has_otg_trim(struct spmi_device *sdev)
++{
++	return sdev && sdev->usid == 2 && sdev->ctrl &&
++		sdev->ctrl->read_cmd == pmic_arb_read_cmd &&
++		sdev->ctrl->write_cmd == pmic_arb_write_cmd;
++}
++
++/*
++ * Atomically perform only the existing OTG SEC_ACCESS -> trim read ->
++ * conditional trim write sequence against this controller's IRQ and
++ * regmap traffic. This is not a generic register API and does not cover
++ * other SPMI controllers, masters, RPM, firmware or the I2C parallel
++ * charger. All command formatting is done before taking the raw lock;
++ * the locked region uses only _unlocked accessors and cannot sleep.
++ */
++int qcom_pmi8994_otg_trim(struct spmi_device *sdev, bool skip_disabled)
++{
++	struct spmi_controller *ctrl;
++	struct spmi_pmic_arb_bus *bus;
++	const u16 sec = 0x11d0, trim = 0x11f6;
++	const u8 key = 0xa5, sid = sdev ? sdev->usid : 0;
++	u32 sc, so, rc, ro, wc, wo;
++	unsigned long flags;
++	u8 old, val;
++	int ret;
++
++	if (!qcom_pmi8994_has_otg_trim(sdev))
++		return -EXDEV;
++	ctrl = sdev->ctrl;
++	bus = spmi_controller_get_drvdata(ctrl);
++	if (!bus)
++		return -ENODEV;
++
++	ret = pmic_arb_fmt_write_cmd(bus, SPMI_CMD_EXT_WRITEL, sid, sec, 1,
++				     &sc, &so);
++	if (ret)
++		return ret;
++	ret = pmic_arb_fmt_read_cmd(bus, SPMI_CMD_EXT_READL, sid, trim, 1,
++				    &rc, &ro);
++	if (ret)
++		return ret;
++	ret = pmic_arb_fmt_write_cmd(bus, SPMI_CMD_EXT_WRITEL, sid, trim, 1,
++				     &wc, &wo);
++	if (ret)
++		return ret;
++
++	raw_spin_lock_irqsave(&bus->lock, flags);
++	ret = pmic_arb_write_cmd_unlocked(ctrl, sc, so, sid, sec, &key, 1);
++	if (ret)
++		goto out;
++	ret = pmic_arb_read_cmd_unlocked(ctrl, rc, ro, sid, trim, &old, 1);
++	if (ret)
++		goto out;
++	val = skip_disabled ? old | BIT(2) : old & ~BIT(2);
++	if (val != old)
++		ret = pmic_arb_write_cmd_unlocked(ctrl, wc, wo, sid, trim, &val, 1);
++out:
++	raw_spin_unlock_irqrestore(&bus->lock, flags);
++	return ret;
++}
++#endif
++
+ enum qpnpint_regs {
+ 	QPNPINT_REG_RT_STS		= 0x10,
+ 	QPNPINT_REG_SET_TYPE		= 0x11,
+--- a/include/soc/qcom/qcom-spmi-pmic.h
++++ b/include/soc/qcom/qcom-spmi-pmic.h
+@@ -58,6 +58,15 @@
+ #define PM660_FAB_ID_TSMC	0x2
+ #define PM660_FAB_ID_MX		0x3
+ 
++struct spmi_device;
++
++/*
++ * Private built-in helper for the PMI8994 OTG provider. This is deliberately
++ * not exported to modules and is not a generic SPMI/register interface.
++ */
++bool qcom_pmi8994_has_otg_trim(struct spmi_device *sdev);
++int qcom_pmi8994_otg_trim(struct spmi_device *sdev, bool skip_disabled);
++
+ struct qcom_spmi_pmic {
+ 	unsigned int type;
+ 	unsigned int subtype;

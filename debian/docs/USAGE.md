@@ -76,6 +76,7 @@ for rel in \
   usr/lib/systemd/system/ath10k-watchdog.service \
   usr/lib/systemd/system/ath10k-watchdog.timer \
   etc/modules-load.d/bullhead-bluetooth.conf \
+  etc/modprobe.d/bullhead-pmi8994-fg.conf \
   etc/systemd/network/10-usb-ncm.network \
   etc/systemd/network/20-wlan-sta.network \
   etc/wpa_supplicant/wpa_supplicant-wlp1s0.conf
@@ -105,6 +106,7 @@ install -D -m 0644 "$SRC/overlay/usr/lib/systemd/system/bullhead-bluetooth-addre
 install -D -m 0644 "$SRC/overlay/usr/lib/systemd/system/ath10k-watchdog.service" /usr/lib/systemd/system/ath10k-watchdog.service
 install -D -m 0644 "$SRC/overlay/usr/lib/systemd/system/ath10k-watchdog.timer" /usr/lib/systemd/system/ath10k-watchdog.timer
 install -D -m 0644 "$SRC/overlay/etc/modules-load.d/bullhead-bluetooth.conf" /etc/modules-load.d/bullhead-bluetooth.conf
+install -D -m 0644 "$SRC/overlay/etc/modprobe.d/bullhead-pmi8994-fg.conf" /etc/modprobe.d/bullhead-pmi8994-fg.conf
 install -D -m 0644 "$SRC/overlay/etc/systemd/network/10-usb-ncm.network" /etc/systemd/network/10-usb-ncm.network
 install -D -m 0644 "$SRC/overlay/etc/systemd/network/20-wlan-sta.network" /etc/systemd/network/20-wlan-sta.network
 install -D -m 0600 "$SRC/overlay/etc/wpa_supplicant/wpa_supplicant-wlp1s0.conf" /etc/wpa_supplicant/wpa_supplicant-wlp1s0.conf

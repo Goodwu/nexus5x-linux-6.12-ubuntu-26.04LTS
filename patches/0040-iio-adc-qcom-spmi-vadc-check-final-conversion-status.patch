@@ -1,0 +1,52 @@
+--- a/drivers/iio/adc/qcom-spmi-vadc.c
++++ b/drivers/iio/adc/qcom-spmi-vadc.c
+@@ -268,6 +268,14 @@
+ 		usleep_range(VADC_CONV_TIME_MIN_US, VADC_CONV_TIME_MAX_US);
+ 	}
+ 
++	ret = vadc_read(vadc, VADC_STATUS1, &sta1);
++	if (ret)
++		return ret;
++
++	sta1 &= VADC_STATUS1_REQ_STS_EOC_MASK;
++	if (sta1 == VADC_STATUS1_EOC)
++		return 0;
++
+ 	vadc_show_status(vadc);
+ 
+ 	return -ETIMEDOUT;
+@@ -304,7 +312,7 @@
+ 			      struct vadc_channel_prop *prop, u16 *data)
+ {
+ 	unsigned int timeout;
+-	int ret;
++	int ret, disable_ret;
+ 
+ 	mutex_lock(&vadc->lock);
+ 
+@@ -336,14 +344,21 @@
+ 
+ 		/* Double check conversion status */
+ 		ret = vadc_poll_wait_eoc(vadc, VADC_CONV_TIME_MIN_US);
+-		if (ret)
+-			goto err_disable;
+-	}
++	}
++
++	if (ret)
++		goto err_disable;
+ 
+ 	ret = vadc_read_result(vadc, data);
+ 
+ err_disable:
+-	vadc_set_state(vadc, false);
++	disable_ret = vadc_set_state(vadc, false);
++	if (disable_ret) {
++		dev_err(vadc->dev, "disable failed: %d (conversion: %d)\n",
++			disable_ret, ret);
++		if (!ret)
++			ret = disable_ret;
++	}
+ 	if (ret)
+ 		dev_err(vadc->dev, "conversion failed\n");
+ unlock:

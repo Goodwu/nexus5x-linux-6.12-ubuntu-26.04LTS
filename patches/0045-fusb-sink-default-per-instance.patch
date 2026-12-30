@@ -1,0 +1,99 @@
+--- a/drivers/usb/misc/fusb301.c
++++ b/drivers/usb/misc/fusb301.c
+@@ -18,6 +18,11 @@
+  * target-role-fault-guard-20261226. Adds an opt-in sink_only parameter
+  * (default false; built-in bootarg fusb301.sink_only=1) that keeps the
+  * controller in SNK-only and refuses all VBUS-source / HOST requests.
++ *
++ * Isolated candidate fusb301-sink-default-20261226 adds a per-instance
++ * "fcs,sink-only" DT boolean. The effective instance policy is the module
++ * parameter OR the DT property, so a board can opt in at compile time while
++ * the module parameter remains an explicit override and defaults to false.
+  */
+ 
+ #include <linux/delay.h>
+@@ -66,6 +71,7 @@
+ 	bool vbus_vote;		/* successful consumer enable, not a pin level */
+ 	bool vbus_off_failed;	/* event-path disable failed; retry only on remove */
+ 	bool faulted;		/* sticky for this binding */
++	bool sink_only;		/* module parameter || DT "fcs,sink-only" */
+ 	enum usb_role role;
+ };
+ 
+@@ -77,9 +83,10 @@
+ static bool fusb301_boot_fault;
+ 
+ /*
+- * Opt-in for a USB-gadget router: keep the CC controller sink-only and never
+- * source VBUS or request HOST. Read-only and false by default so normal
+- * dual-role behavior is unchanged unless fusb301.sink_only=1 is passed.
++ * Global opt-in for a USB-gadget router: keep the CC controller sink-only and
++ * never source VBUS or request HOST. Read-only and false by default so normal
++ * dual-role behavior is unchanged unless fusb301.sink_only=1 is passed. Each
++ * instance may also enable the policy with its "fcs,sink-only" DT property.
+  */
+ static bool sink_only;
+ module_param(sink_only, bool, 0444);
+@@ -108,7 +115,7 @@
+ 	int ret;
+ 
+ 	/* Sink-only refuses every attempt to source, regardless of latch state. */
+-	if (on && sink_only)
++	if (on && f->sink_only)
+ 		return -EIO;
+ 	if (on && (f->faulted || fusb301_boot_fault ||
+ 		   usb_role_switch_fault_latched(f->role_sw)))
+@@ -138,7 +145,7 @@
+ 	int ret;
+ 
+ 	/* Sink-only refuses every attempt to request HOST, even a cached one. */
+-	if (role == USB_ROLE_HOST && sink_only)
++	if (role == USB_ROLE_HOST && f->sink_only)
+ 		return -EIO;
+ 	if (role == USB_ROLE_HOST &&
+ 	    (f->faulted || fusb301_boot_fault ||
+@@ -204,7 +211,7 @@
+ 			return type;
+ 		switch (type & (TYPE_SNK | TYPE_SRC)) {
+ 		case TYPE_SNK:
+-			if (sink_only)
++			if (f->sink_only)
+ 				break;
+ 			if ((status & STATUS_VBUS_OK) && !f->vbus_vote) {
+ 				dev_warn(&f->client->dev, "sink attached but VBUS present\n");
+@@ -216,7 +223,7 @@
+ 			break;
+ 		default:
+ 			/* Accessories are unsupported. Never start sourcing here. */
+-			if (sink_only)
++			if (f->sink_only)
+ 				break;
+ 			return f->vbus_vote ? -EPROTO : 0;
+ 		}
+@@ -275,11 +282,17 @@
+ 	struct device *dev = &client->dev;
+ 	struct fusb301 *f;
+ 	int id, mode, ctl, ret;
++	bool dt_sink_only;
+ 
+ 	f = devm_kzalloc(dev, sizeof(*f), GFP_KERNEL);
+ 	if (!f)
+ 		return -ENOMEM;
+ 	f->client = client;
++	dt_sink_only = dev->of_node &&
++		       of_property_read_bool(dev->of_node, "fcs,sink-only");
++	f->sink_only = sink_only || dt_sink_only;
++	dev_info(dev, "FUSB301 sink_only policy active=%d (module=%d dt=%d)\n",
++		 f->sink_only, sink_only, dt_sink_only);
+ 	mutex_init(&f->lock);
+ 	f->role = USB_ROLE_NONE;
+ 	/* A new binding never clears a boot-scoped port fault. */
+@@ -319,7 +332,7 @@
+ 	      fusb301_write(f, REG_MASK, 0);
+ 	if (ret)
+ 		goto err;
+-	if (sink_only) {
++	if (f->sink_only) {
+ 		/*
+ 		 * Sink-only: never program DRP. Preserve an already SNK-only
+ 		 * controller; otherwise select SNK and enable error recovery in

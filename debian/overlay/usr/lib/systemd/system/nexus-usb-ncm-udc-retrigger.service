@@ -1,0 +1,27 @@
+# Nexus 5X USB NCM re-trigger (public-fork overlay copy).
+# Adapted from the device-tested unit under /etc/systemd/system; the helper
+# script itself is byte-identical to the deployed copy. Only this unit is
+# adjusted to the overlay conventions:
+#   * gadget script lives at /usr/local/libexec/nexus-usb-ncm-gadget
+#   * the boot unit that creates the gadget is nexus-usb-ncm.service
+# The re-trigger is event-driven (udev: UDC appears) and has no [Install]
+# section, so it never starts on its own at boot.
+[Unit]
+Description=Re-apply Nexus 5X USB NCM gadget when a UDC appears
+After=nexus-usb-ncm.service sys-kernel-config.mount
+Wants=sys-kernel-config.mount
+# Only meaningful once the boot gadget unit has been started at least once;
+# ordering alone does not express that for an event-activated unit.
+Requisite=nexus-usb-ncm.service
+
+[Service]
+Type=oneshot
+# No RemainAfterExit: returns to inactive after every run, so a later
+# remove->add UDC transition starts a fresh job. Overlapping requests for
+# this unit are coalesced by systemd into the active start job.
+# Point the unchanged helper at the overlay location of the gadget script.
+Environment=NEXUS_NCM_ORIG_SCRIPT=/usr/local/libexec/nexus-usb-ncm-gadget
+ExecStart=/usr/local/libexec/nexus-usb-ncm-udc-retrigger
+TimeoutStartSec=30
+StandardOutput=journal
+StandardError=journal

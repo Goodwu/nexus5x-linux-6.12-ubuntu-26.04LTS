@@ -10,9 +10,10 @@ compatible qcom,pmi8994-fg-snapshot (reg 0x4000).
 Function: probe verifies the parent PMIC topology (SPMI USID 2, node
 pmic@2, PMI8994 compatible) and the parent regmap geometry, then
 registers a power_supply class device exposing CAPACITY from the SOC
-shadow register pair at 0x4009 (two bytes bulk-read; both bytes must
-match, three reads must agree within a rounding tolerance - div-round-up
-variant, the exact build that was device-verified). A root-only (0400)
+shadow register pair at 0x4009. Each attempt bulk-reads two bytes; the
+first matching pair is converted to percent with DIV_ROUND_UP. It retries
+up to three times on a mismatched pair; a bus error ends the attempts.
+A root-only (0400)
 status_sample attribute aggregates charger status bits (CHGR_STS
 0x100e, CHGR_RT_STS 0x1010, USBIN_INPUT 0x130d, USBIN_RT_STS 0x1310,
 DCIN_RT_STS 0x1410) read through the SID2 parent regmap at absolute
@@ -21,8 +22,9 @@ with the read-only enable_status_property module parameter (0444).
 
 Read-only boundary: no regmap or I2C/SPI writes anywhere, no MEMIF
 request (memif is never touched; capacity reads use plain SPMI
-registers only), no caching, no work items, no interrupts. Failed
-reads return the error unchanged.
+registers only), no caching, no work items, no interrupts. CAPACITY bus
+errors or three mismatched pairs, and STATUS read errors, return -ENODATA.
+The diagnostic status_sample attribute returns the underlying read error.
 
 Device verification (RAM boot, no partition flash, p37 SHA unchanged
 8d73c4ef..., warn_count unchanged):

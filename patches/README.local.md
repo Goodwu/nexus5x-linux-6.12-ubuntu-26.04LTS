@@ -1,19 +1,20 @@
-# Local patches 0026–0038
+# Local patches
 
 Patches `0001`–`0025` are inherited from the upstream project this fork is
 based on (display, SMP, clocks, PCIe and other msm8992/msm8994 enablement
 work; described in [`docs/upstream-README.md`](../docs/upstream-README.md)).
-Patches `0026`–`0038` are this fork's own additions. `scripts/prepare-kernel.sh`
-applies the whole series with `git am`, in numeric order:
+Patches `0026` onward include this fork's own additions. `scripts/prepare-kernel.sh`
+applies all present `.patch` files with `git am`, in numeric order:
 
 1. Before applying any patch it copies the board device trees from `dts/`
    (`bullhead-*.dtsi` and the two `msm8992-lg-bullhead-rev-*-learn.dts`
    files) into the kernel tree at `arch/arm64/boot/dts/qcom/`, and records
    them as the commit `bullhead dts`. Several local patches modify files that
    live there (0034 and 0036), so the copy must happen before `git am`.
-2. It then applies `patches/*.patch` (`0001`–`0038`) with `git am`,
-   wrapping header-less patches (0035–0037, plain diffs) into a minimal
-   mbox first.
+2. It then applies `patches/*.patch` with `git am`, followed by any local
+   uncommitted diagnostic patches under `patches/diag/*.patch` (independently
+   numbered starting at `0001`), wrapping header-less patches (including
+   0035–0037 and 0040) into a minimal mbox first.
 
 `build-kernel.sh` therefore no longer copies `dts/*.dts*` after patching:
 the patched copies already sit in the tree, and a re-copy would overwrite
@@ -21,8 +22,9 @@ the patched `bullhead-usb.dtsi` and silently undo patch 0036. The board
 `dts/` directory remains the source of truth for those files; patch 0036 is
 written against exactly the `dts/bullhead-usb.dtsi` copy.
 
-Patch bytes are pinned in [`SHA256SUMS.local`](SHA256SUMS.local); verify with
-`shasum -a 256 -c SHA256SUMS.local` from this directory.
+Selected patch bytes are pinned in [`SHA256SUMS.local`](SHA256SUMS.local);
+verify the listed files with `shasum -a 256 -c SHA256SUMS.local` from this
+directory. The manifest does not currently list every patch.
 
 ## 0026–0029: Bullhead RTC offset persistence (v7)
 
@@ -119,6 +121,45 @@ is instrumentation only.
   target Nexus 5X and loaded successfully. The actual battery state was
   `Charging`, with the red LED trigger at brightness 255 and the green LED at
   brightness 0. The Android channel mapping remains a board-level assumption.
+
+## 0040: Qualcomm SPMI VADC completion and error handling
+
+`0040-iio-adc-qcom-spmi-vadc-check-final-conversion-status.patch` checks
+STATUS1 once after the final existing polling sleep, propagates errors from
+the polling and interrupt paths before reading DATA, and reports an ADC disable
+error when no earlier conversion error exists. It does not change the existing IRQ
+configuration, device tree, timeout units or channel ABI.
+
+On one Nexus 5X rev 1.0 fresh boot, a separately built module containing this
+fix was confirmed by its loaded build ID; both SID0 and SID2 bound, and three
+SID2 `batt_therm` raw reads succeeded. An earlier isolated diagnostic observed
+five conversions whose final STATUS1 read changed from busy to EOC. These
+results do not establish calibrated battery temperature or long-term
+stability. Originally validated as `0042` in an isolated `0001–0042` replay
+before the PCIe diagnostic patches were moved out to `patches/diag/`; the
+production module was built separately, not as part of a complete series
+kernel build.
+
+## 0041: PMI8994 OTG SID2 arbiter synchronization
+
+`0041-otg-pmi8994-arbiter-sync.patch` serializes the PMI8994 OTG SID2
+SEC_ACCESS/trim6 sequence against raw SPMI operations on the same Qualcomm
+PMIC-arbiter controller. The protected path is selected only when the OTG
+map and parent device match, the PMI8994 compatible and register bases match,
+SID2 resolves to that same parent device, and the controller has the expected
+Qualcomm arbiter callbacks. This is same-controller serialization; it does
+not cover other SPMI masters/controllers, firmware/RPM access, or unrelated
+charger buses.
+
+Configurations or targets that do not match use the historical regmap
+fallback. That fallback is not protected against raw arbiter interleaving and
+does not satisfy a prerequisite for future main-charge writes. The patch
+does not implement USB role switching, main-charge control, or bit1 writes.
+
+Validation is offline only: extracted real-function host tests with software
+stubs and ARM64 object builds with `W=e V=1` for the protected y/y and
+fallback module configurations. There was no device test, full kernel image,
+module/modpost link, lockdep run, or hardware validation.
 
 ## 0035–0037: Bullhead DWC3 USB fixes (VBUS override, USB2 PHY mux, logging)
 
@@ -242,3 +283,73 @@ cleanly on top of `0001`–`0025` in numeric order; applying `0026`–`0038`
 onto a tree that lacks `0001`–`0025` is not expected to work in general
 (the trees overlap only in unrelated files, but that combination is
 untested).
+
+## 0042–0057: Deployed host-charge / DWC3 / FUSB backport series
+
+Base: the public-fork derived source after patches `0001`–`0041` (with the
+board DTS files installed by `prepare-kernel.sh`). Source patches, replay
+records and file-by-file production hashes are archived under
+`research/bullhead-charge-port/dwc3-backport-20261229-a01/`. (Originally
+merged as `0044–0059` before the two uncommitted PCIe diagnostic patches were
+moved to `patches/diag/`.)
+
+| Patch | Content and source |
+|---|---|
+| 0042 | USB role-switch host commit/latch API (`role.h`, `roles/class.c`), extracted from the reviewed 12-26 host-role guard. |
+| 0043 | FUSB301 fault publisher and quiesce path, extracted from the same guard. |
+| 0044 | FUSB sink-only policy bridge from `fusb301-sink-only-20261226`. |
+| 0045 | FUSB per-instance sink-default policy; host-charge-ram 01. |
+| 0046 | FUSB powered-data-host prototype; host-charge-ram 02. |
+| 0047 | DWC3 main-charge coordinator, provider/arbiter/header and DWC3 Kconfig delta. |
+| 0048 | Bullhead `fcs,allow-powered-host` DT property; host-charge-ram 03. |
+| 0049–0053 | The five DWC3 stale-host-cancel v3 patches, in their original order. |
+| 0054 | Publish the xHCI pointer only after successful platform registration. |
+| 0055 | The DWC3 debugfs role-write guard section from the reviewed 12-26 patch. |
+| 0056 | Remove the DWC3 debugfs `mode` write path and expose it read-only. |
+| 0057 | Add the read-only DWC3 `role_snapshot` result fields. |
+
+Compatibility adjustments: 0044 and 0046 only remove `kernel/` from the first
+two file path headers. 0054 has a valid mbox header so `prepare-kernel.sh`
+uses its `From ` branch without wrapping it again. No hunks were altered.
+The public-fork `pmi8994.dtsi` comments retain the more accurate
+`IRQ_TYPE_EDGE_RISING` and IRQ-storm explanation; the deployed source's
+obsolete “level-low” comment is intentionally not copied. The IRQ property
+is unchanged, so this comment difference does not affect the DTB.
+
+Required config: `CONFIG_QCOM_PMI8994_MAIN_CHARGE_COORD=y` in
+`config/baseline.config`; the coordinator also requires DWC3 dual-role and
+built-in SPMI arbiter and PMI8994 OTG provider.
+
+Validation: an isolated `/tmp` git repository copied the 91-file source
+scope and ran the same header-wrapping and `git am` order as
+`prepare-kernel.sh`. All 16 patches applied with exit 0; all commits have
+non-empty author name/email. Ninety of 91 files match the OMV combo source
+byte-for-byte; the sole difference is the intentionally retained DTS comment.
+This is a reverse freeze of deployed bytes, **not approval of the entire
+series**. Earlier coordinator v3 was independently NO-GO; v4 only permitted
+isolated target Kbuild. The five v3 patches have no Critical review. The
+debugfs mode-ro patch has no independent review. xHCI publication and role
+snapshot have narrow independent offline clearance. All six files from the
+12-26 host-role guard are represented in the series. The FUSB sink-only
+candidate had conditional PASS for host tests only; the combined series has
+not received a new independent end-to-end review or hardware validation.
+
+## 0058: restore SID2 charge-register probe node
+
+Adds the deployed SID2 `pmic@2` charge-register child (`reg = <0x1200>`,
+`status = "okay"`) for the 0030 read-only probe and its three register
+attributes. The driver has no write path, but read-only access does not prove
+that hardware reads have no side effects. Offline validation: the normalized
+rev-10 DTB matches the deployed combo `learn.dtb`; rev-101 has the same SID2
+node properties. (Originally merged as `0060`.) On OMV, `0058` was chained
+with `git am` on top of the `0001–0057` build tree and the two `-learn` DTBs
+were rebuilt cleanly; R1 RAM boot with the `0057` `Image.gz` and `0058`
+rev-10 DTB succeeded on the target device (`research/bullhead-charge-port/public-fork-0060-device-test-20261230-a01/RESULT.md`).
+
+## Local diagnostic patches (`patches/diag/`, uncommitted)
+
+Temporary diagnostic patches (e.g. PCIe link-reset/snapshot hooks) live under
+`patches/diag/` with independent numbering starting at `0001`. They are kept
+uncommitted and are excluded from `SHA256SUMS.local`, but
+`scripts/prepare-kernel.sh` applies `patches/diag/*.patch` automatically after
+the formal series on every build.

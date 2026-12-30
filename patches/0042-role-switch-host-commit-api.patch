@@ -1,0 +1,168 @@
+--- a/include/linux/usb/role.h
++++ b/include/linux/usb/role.h
+@@ -51,6 +51,10 @@
+ #if IS_ENABLED(CONFIG_USB_ROLE_SWITCH)
+ int usb_role_switch_set_role(struct usb_role_switch *sw, enum usb_role role);
+ enum usb_role usb_role_switch_get_role(struct usb_role_switch *sw);
++void usb_role_switch_latch_fault(struct usb_role_switch *sw);
++bool usb_role_switch_fault_latched(struct usb_role_switch *sw);
++bool usb_role_switch_begin_host_commit(struct usb_role_switch *sw);
++void usb_role_switch_end_host_commit(struct usb_role_switch *sw);
+ struct usb_role_switch *usb_role_switch_get(struct device *dev);
+ struct usb_role_switch *fwnode_usb_role_switch_get(struct fwnode_handle *node);
+ void usb_role_switch_put(struct usb_role_switch *sw);
+@@ -77,6 +81,20 @@
+ {
+ 	return USB_ROLE_NONE;
+ }
++
++static inline void usb_role_switch_latch_fault(struct usb_role_switch *sw) { }
++
++static inline bool usb_role_switch_fault_latched(struct usb_role_switch *sw)
++{
++	return false;
++}
++
++static inline bool usb_role_switch_begin_host_commit(struct usb_role_switch *sw)
++{
++	return true;
++}
++
++static inline void usb_role_switch_end_host_commit(struct usb_role_switch *sw) { }
+ 
+ static inline struct usb_role_switch *usb_role_switch_get(struct device *dev)
+ {
+--- a/drivers/usb/roles/class.c
++++ b/drivers/usb/roles/class.c
+@@ -24,9 +24,12 @@
+ 	struct device dev;
+ 	struct lock_class_key key;
+ 	struct mutex lock; /* device lock*/
++	struct lock_class_key host_key;
++	struct mutex host_gate; /* serializes HOST commit against fault latch */
+ 	struct module *module; /* the module this device depends on */
+ 	enum usb_role role;
+ 	bool registered;
++	bool fault_latched;	/* sticky per switch until unregister */
+ 
+ 	/* From descriptor */
+ 	struct device *usb2_port;
+@@ -84,6 +87,16 @@
+ 
+ 	mutex_lock(&sw->lock);
+ 
++	/*
++	 * Once latched, only an explicit DEVICE request is allowed through.
++	 * USB_ROLE_NONE can map to HOST in a controller callback (default
++	 * mode), so it is refused together with USB_ROLE_HOST.
++	 */
++	if (READ_ONCE(sw->fault_latched) && role != USB_ROLE_DEVICE) {
++		mutex_unlock(&sw->lock);
++		return -EIO;
++	}
++
+ 	ret = sw->set(sw, role);
+ 	if (!ret) {
+ 		sw->role = role;
+@@ -95,6 +108,83 @@
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(usb_role_switch_set_role);
++
++/**
++ * usb_role_switch_latch_fault - Latch a port fault on this role switch
++ * @sw: USB role switch
++ *
++ * Once latched, role requests other than USB_ROLE_DEVICE are refused with
++ * -EIO until the switch is unregistered. The latch is part of the switch
++ * object, so it survives consumer unbind/rebind while the controller's
++ * switch instance persists.
++ *
++ * Takes the switch HOST commit gate, so when this returns any HOST commit
++ * critical section already in progress (started with
++ * usb_role_switch_begin_host_commit()) has finished, and every later
++ * begin_host_commit() fails. Must be called from sleepable context.
++ */
++void usb_role_switch_latch_fault(struct usb_role_switch *sw)
++{
++	if (IS_ERR_OR_NULL(sw))
++		return;
++
++	mutex_lock(&sw->host_gate);
++	WRITE_ONCE(sw->fault_latched, true);
++	mutex_unlock(&sw->host_gate);
++}
++EXPORT_SYMBOL_GPL(usb_role_switch_latch_fault);
++
++/**
++ * usb_role_switch_fault_latched - Query the sticky port fault latch
++ * @sw: USB role switch
++ */
++bool usb_role_switch_fault_latched(struct usb_role_switch *sw)
++{
++	if (IS_ERR_OR_NULL(sw))
++		return false;
++
++	return READ_ONCE(sw->fault_latched);
++}
++EXPORT_SYMBOL_GPL(usb_role_switch_fault_latched);
++
++/**
++ * usb_role_switch_begin_host_commit - Enter a HOST commit critical section
++ * @sw: USB role switch
++ *
++ * Controllers that commit HOST asynchronously (e.g. DWC3 queues work from
++ * its set callback) must hold this gate from before the commit point until
++ * the HOST-capable transition is complete, and pair it with
++ * usb_role_switch_end_host_commit(). If the fault latch is already set the
++ * gate is not taken and false is returned; the caller must not call
++ * usb_role_switch_end_host_commit() in that case. NULL/ERR switches have
++ * no latch and return true (with a no-op end).
++ */
++bool usb_role_switch_begin_host_commit(struct usb_role_switch *sw)
++{
++	if (IS_ERR_OR_NULL(sw))
++		return true;
++
++	mutex_lock(&sw->host_gate);
++	if (READ_ONCE(sw->fault_latched)) {
++		mutex_unlock(&sw->host_gate);
++		return false;
++	}
++	return true;
++}
++EXPORT_SYMBOL_GPL(usb_role_switch_begin_host_commit);
++
++/**
++ * usb_role_switch_end_host_commit - Leave a HOST commit critical section
++ * @sw: USB role switch
++ */
++void usb_role_switch_end_host_commit(struct usb_role_switch *sw)
++{
++	if (IS_ERR_OR_NULL(sw))
++		return;
++
++	mutex_unlock(&sw->host_gate);
++}
++EXPORT_SYMBOL_GPL(usb_role_switch_end_host_commit);
+ 
+ /**
+  * usb_role_switch_get_role - Get the USB role for a switch
+@@ -333,6 +423,8 @@
+ {
+ 	struct usb_role_switch *sw = to_role_switch(dev);
+ 
++	mutex_destroy(&sw->host_gate);
++	lockdep_unregister_key(&sw->host_key);
+ 	mutex_destroy(&sw->lock);
+ 	lockdep_unregister_key(&sw->key);
+ 	kfree(sw);
+@@ -375,6 +467,8 @@
+ 
+ 	lockdep_register_key(&sw->key);
+ 	mutex_init_with_key(&sw->lock, &sw->key);
++	lockdep_register_key(&sw->host_key);
++	mutex_init_with_key(&sw->host_gate, &sw->host_key);
+ 
+ 	sw->allow_userspace_control = desc->allow_userspace_control;
+ 	sw->usb2_port = desc->usb2_port;

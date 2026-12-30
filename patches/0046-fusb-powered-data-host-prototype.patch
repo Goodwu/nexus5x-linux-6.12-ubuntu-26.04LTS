@@ -1,0 +1,674 @@
+--- a/drivers/usb/misc/fusb301.c
++++ b/drivers/usb/misc/fusb301.c
+@@ -1,28 +1,25 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Fairchild FUSB301 USB Type-C CC controller, as on the Nexus 5X, after the
+- * 3.10 kernel's drivers/usb/misc/fusb301.c, cut down to the data role:
++ * Fairchild FUSB301 USB Type-C CC controller, as on the Nexus 5X. This
++ * prototype is derived from fusb301-sink-default-20261226 and is intentionally
++ * fixed-SNK/no-boost: every VBUS-source attempt is refused and MODE is never
++ * programmed as SRC or DRP.
+  *
+- *   sink attached (a keyboard, mouse or OTG adapter: Rd on CC) -> VBUS on
+- *   (vbus-supply), USB role host;
+- *   source attached (a PC or charger: Rp on CC) -> USB role device;
+- *   detach -> VBUS off, USB role device.
++ * The optional DT boolean "fcs,allow-powered-host" exposes a root-only 0600
++ * "powered_host" device attribute. Writing 1 requires two stable fresh samples
++ * of MODE_SNK + ATTACH + VBUS_OK + single valid CC ORIENT + TYPE_SRC and a
++ * disabled, unvoted regulator, then queues exactly one HOST role request.
++ * Return 0 from the role-switch core only means queued, not committed; state
++ * is reported as requested_unconfirmed. Writing 0 or observing an invalid
++ * port issues an independent DEVICE request. No VBUS-source path exists.
+  *
+- * The chip toggles as a dual-role port (DRP) by itself; LK leaves it so. It
+- * is only reprogrammed if it is not in a DRP mode, so a PC link that is up
+- * at boot is not dropped. Not ported: the software Try.SNK emulation (it
+- * only matters between two dual-role ports), accessory and current
+- * advertisement handling, the rev 1.0 BC level workaround.
++ * If "fcs,sink-only" and "fcs,allow-powered-host" are both present, that is an
++ * explicit policy conflict: sink-only wins (fail-closed), no powered_host
++ * attribute is created, and direct show/store callbacks return -EIO.
+  *
+- * Isolated candidate fusb301-sink-only-20261226, based on
+- * target-role-fault-guard-20261226. Adds an opt-in sink_only parameter
+- * (default false; built-in bootarg fusb301.sink_only=1) that keeps the
+- * controller in SNK-only and refuses all VBUS-source / HOST requests.
+- *
+- * Isolated candidate fusb301-sink-default-20261226 adds a per-instance
+- * "fcs,sink-only" DT boolean. The effective instance policy is the module
+- * parameter OR the DT property, so a board can opt in at compile time while
+- * the module parameter remains an explicit override and defaults to false.
++ * The module parameter "sink_only" remains read-only and acts as a hard
++ * disable for powered_host admission. Per-instance "fcs,sink-only" continues
++ * to select the default sink policy and is reported in the policy log.
+  */
+ 
+ #include <linux/delay.h>
+@@ -46,6 +43,7 @@
+ #define MODE_SNK		BIT(2)
+ #define MODE_DRP_ACC		BIT(5)
+ #define MODE_DRP		BIT(4)
++#define MODE_MASK		GENMASK(5, 0)
+ 
+ #define CONTROL_INT_MASK	BIT(0)
+ #define CONTROL_HOST_CUR	GENMASK(2, 1)
+@@ -55,6 +53,9 @@
+ 
+ #define STATUS_ATTACH		BIT(0)
+ #define STATUS_VBUS_OK		BIT(3)
++#define STATUS_ORIENT_MASK	GENMASK(5, 4)
++#define ORIENT_CC1		BIT(4)
++#define ORIENT_CC2		BIT(5)
+ 
+ #define TYPE_SNK		BIT(4)
+ #define TYPE_SRC		BIT(3)
+@@ -62,6 +63,18 @@
+ #define INT_DETACH		BIT(1)
+ #define INT_ATTACH		BIT(0)
+ 
++enum fusb301_powered_host_state {
++	FUSB301_POWERED_OFF,
++	FUSB301_POWERED_REQUESTED_UNCONFIRMED,
++	FUSB301_POWERED_REVOKE_UNCONFIRMED,
++};
++
++struct fusb301_powered_sample {
++	int mode;
++	int status;
++	int type;
++};
++
+ struct fusb301 {
+ 	struct i2c_client *client;
+ 	struct regulator *vbus;
+@@ -72,6 +85,10 @@
+ 	bool vbus_off_failed;	/* event-path disable failed; retry only on remove */
+ 	bool faulted;		/* sticky for this binding */
+ 	bool sink_only;		/* module parameter || DT "fcs,sink-only" */
++	bool allow_powered_host; /* DT "fcs,allow-powered-host" */
++	bool powered_host_conflict; /* both DT properties present: fail closed */
++	bool powered_host_attr;	/* sysfs attribute exists for this binding */
++	enum fusb301_powered_host_state powered_state;
+ 	enum usb_role role;
+ };
+ 
+@@ -83,10 +100,9 @@
+ static bool fusb301_boot_fault;
+ 
+ /*
+- * Global opt-in for a USB-gadget router: keep the CC controller sink-only and
+- * never source VBUS or request HOST. Read-only and false by default so normal
+- * dual-role behavior is unchanged unless fusb301.sink_only=1 is passed. Each
+- * instance may also enable the policy with its "fcs,sink-only" DT property.
++ * Read-only module hard-disable for manual powered_host admission. The
++ * candidate is fixed-SNK/no-boost regardless of this value; setting it true
++ * also refuses HOST even when DT allows the powered_host attribute.
+  */
+ static bool sink_only;
+ module_param(sink_only, bool, 0444);
+@@ -114,29 +130,29 @@
+ {
+ 	int ret;
+ 
+-	/* Sink-only refuses every attempt to source, regardless of latch state. */
+-	if (on && f->sink_only)
+-		return -EIO;
+-	if (on && (f->faulted || fusb301_boot_fault ||
+-		   usb_role_switch_fault_latched(f->role_sw)))
++	/*
++	 * This candidate is fixed-SNK/no-boost: refuse every source attempt,
++	 * including the legacy generic update path and even before checking
++	 * the cached vote or fault latches.
++	 */
++	if (on)
+ 		return -EIO;
+-	if (on == f->vbus_vote)
++	if (!f->vbus_vote)
+ 		return 0;
+ 	if (!f->vbus)
+ 		return -ENODEV;
+ 
+-	ret = on ? regulator_enable(f->vbus) : regulator_disable(f->vbus);
++	ret = regulator_disable(f->vbus);
+ 	if (ret) {
+-		if (!on)
+-			f->vbus_off_failed = true;
++		f->vbus_off_failed = true;
+ 		fusb301_mark_fault(f);
+-		dev_err(&f->client->dev, "VBUS %s failed: %d, state unknown, vote=%d\n",
+-			on ? "enable" : "disable", ret, f->vbus_vote);
++		dev_err(&f->client->dev,
++			"VBUS disable failed: %d, state unknown, vote=%d\n",
++			ret, f->vbus_vote);
+ 		return ret;
+ 	}
+-	f->vbus_vote = on;
+-	if (!on)
+-		f->vbus_off_failed = false;
++	f->vbus_vote = false;
++	f->vbus_off_failed = false;
+ 	return 0;
+ }
+ 
+@@ -144,12 +160,8 @@
+ {
+ 	int ret;
+ 
+-	/* Sink-only refuses every attempt to request HOST, even a cached one. */
+-	if (role == USB_ROLE_HOST && f->sink_only)
+-		return -EIO;
+-	if (role == USB_ROLE_HOST &&
+-	    (f->faulted || fusb301_boot_fault ||
+-	     usb_role_switch_fault_latched(f->role_sw)))
++	/* Automatic HOST is never allowed; only validated sysfs admission is. */
++	if (role == USB_ROLE_HOST)
+ 		return -EIO;
+ 	if (role == f->role)
+ 		return 0;
+@@ -161,6 +173,149 @@
+ 	return 0;
+ }
+ 
++static int fusb301_powered_reg_disabled(struct fusb301 *f)
++{
++	int enabled;
++
++	if (f->vbus_vote)
++		return -EAGAIN;
++	if (!f->vbus)
++		return -ENODEV;
++	enabled = regulator_is_enabled(f->vbus);
++	if (enabled < 0)
++		return enabled;
++	if (enabled)
++		return -EAGAIN;
++	return 0;
++}
++
++static int fusb301_powered_sample(struct fusb301 *f,
++				  struct fusb301_powered_sample *sample)
++{
++	int mode, status, type, orient;
++
++	mode = fusb301_read(f, REG_MODES);
++	if (mode < 0)
++		return mode;
++	status = fusb301_read(f, REG_STATUS);
++	if (status < 0)
++		return status;
++	type = fusb301_read(f, REG_TYPE);
++	if (type < 0)
++		return type;
++
++	sample->mode = mode;
++	sample->status = status;
++	sample->type = type;
++
++	if ((mode & MODE_MASK) != MODE_SNK)
++		return -EAGAIN;
++	if (!(status & STATUS_ATTACH) || !(status & STATUS_VBUS_OK))
++		return -EAGAIN;
++	orient = status & STATUS_ORIENT_MASK;
++	if (orient != ORIENT_CC1 && orient != ORIENT_CC2)
++		return -EAGAIN;
++	if (type != TYPE_SRC)
++		return -EAGAIN;
++	return 0;
++}
++
++static int fusb301_powered_validate_once(struct fusb301 *f)
++{
++	struct fusb301_powered_sample sample;
++	int ret;
++
++	ret = fusb301_powered_reg_disabled(f);
++	if (ret)
++		return ret;
++	return fusb301_powered_sample(f, &sample);
++}
++
++static int fusb301_powered_validate_stable(struct fusb301 *f)
++{
++	struct fusb301_powered_sample first, second;
++	int ret;
++
++	ret = fusb301_powered_reg_disabled(f);
++	if (ret)
++		return ret;
++	ret = fusb301_powered_sample(f, &first);
++	if (ret)
++		return ret;
++
++	msleep(20);
++
++	ret = fusb301_powered_reg_disabled(f);
++	if (ret)
++		return ret;
++	ret = fusb301_powered_sample(f, &second);
++	if (ret)
++		return ret;
++	if (first.mode != second.mode || first.status != second.status ||
++	    first.type != second.type)
++		return -EAGAIN;
++	return fusb301_powered_reg_disabled(f);
++}
++
++static int fusb301_powered_host_blocked(struct fusb301 *f)
++{
++	if (f->stopping)
++		return -ESHUTDOWN;
++	if (f->powered_host_conflict)
++		return -EPERM;
++	if (!f->allow_powered_host)
++		return -EPERM;
++	if (f->sink_only || sink_only)
++		return -EPERM;
++	if (f->faulted || fusb301_boot_fault ||
++	    usb_role_switch_fault_latched(f->role_sw))
++		return -EPERM;
++	return 0;
++}
++
++/*
++ * A DEVICE request is deliberately independent of f->role. A failure is
++ * retained as unconfirmed. The caller may fall through to the fault/quiesce
++ * safety retry; HOST is never retried.
++ */
++static int fusb301_powered_request_device_locked(struct fusb301 *f,
++						 const char *why)
++{
++	int ret;
++
++	ret = usb_role_switch_set_role(f->role_sw, USB_ROLE_DEVICE);
++	if (ret) {
++		f->powered_state = FUSB301_POWERED_REVOKE_UNCONFIRMED;
++		dev_err(&f->client->dev,
++			"powered_host revoke (%s): DEVICE request failed: %d\n",
++			why, ret);
++		return ret;
++	}
++	f->role = USB_ROLE_DEVICE;
++	f->powered_state = FUSB301_POWERED_OFF;
++	dev_info(&f->client->dev,
++		 "powered_host revoke (%s): DEVICE requested, unconfirmed\n",
++		 why);
++	return 0;
++}
++
++static int fusb301_powered_request_host_locked(struct fusb301 *f)
++{
++	int ret;
++
++	ret = usb_role_switch_set_role(f->role_sw, USB_ROLE_HOST);
++	if (ret) {
++		dev_err(&f->client->dev,
++			"powered_host HOST request failed: %d, no retry\n", ret);
++		return ret;
++	}
++	f->role = USB_ROLE_HOST;
++	f->powered_state = FUSB301_POWERED_REQUESTED_UNCONFIRMED;
++	dev_info(&f->client->dev,
++		 "powered_host requested (unconfirmed): HOST queued\n");
++	return 0;
++}
++
+ /*
+  * Best-effort quiesce once a fault is latched: drop any held VBUS vote and
+  * request DEVICE independently of the regulator result. The DEVICE request
+@@ -169,8 +324,9 @@
+  * so a cached DEVICE must not skip revocation. Core->callback->worker is a
+  * cheap no-op when the controller is already DEVICE. The request returns 0
+  * once the controller queues its role work; actual hardware quiesce is
+- * asynchronous and confirmed only by the controller. Failures are reported
+- * and never retried from the event path; remove tries once more.
++ * asynchronous and confirmed only by the controller. This function itself
++ * makes one attempt; reconcile can invoke it after a failed first DEVICE,
++ * and remove tries once more.
+  */
+ static void fusb301_quiesce(struct fusb301 *f, const char *why,
+ 			    bool force_vbus_retry)
+@@ -186,11 +342,14 @@
+ 	}
+ 	ret = usb_role_switch_set_role(f->role_sw, USB_ROLE_DEVICE);
+ 	if (ret) {
++		if (f->powered_state != FUSB301_POWERED_OFF)
++			f->powered_state = FUSB301_POWERED_REVOKE_UNCONFIRMED;
+ 		dev_err(&f->client->dev,
+ 			"quiesce (%s): DEVICE role request failed: %d, cached role %s\n",
+ 			why, ret, usb_role_string(f->role));
+ 	} else {
+ 		f->role = USB_ROLE_DEVICE;
++		f->powered_state = FUSB301_POWERED_OFF;
+ 		dev_info(&f->client->dev, "USB role: %s\n",
+ 			 usb_role_string(USB_ROLE_DEVICE));
+ 	}
+@@ -200,7 +359,24 @@
+ static int fusb301_update(struct fusb301 *f)
+ {
+ 	int status, type, ret;
+-	bool host = false;
++
++	if (f->powered_state == FUSB301_POWERED_REQUESTED_UNCONFIRMED) {
++		ret = fusb301_powered_validate_once(f);
++		if (ret == -EAGAIN)
++			return fusb301_powered_request_device_locked(f,
++								     "session invalid");
++		if (ret)
++			return ret;
++		/* Still valid: retain the single HOST request without repeating it. */
++		return 0;
++	}
++	/*
++	 * Once revocation is marked unconfirmed, update does not retry it.
++	 * Explicit write 0 and remove may try it again; a failed direct revoke
++	 * in its caller may already have fallen through to fault/quiesce.
++	 */
++	if (f->powered_state == FUSB301_POWERED_REVOKE_UNCONFIRMED)
++		return 0;
+ 
+ 	status = fusb301_read(f, REG_STATUS);
+ 	if (status < 0)
+@@ -209,35 +385,18 @@
+ 		type = fusb301_read(f, REG_TYPE);
+ 		if (type < 0)
+ 			return type;
+-		switch (type & (TYPE_SNK | TYPE_SRC)) {
+-		case TYPE_SNK:
+-			if (f->sink_only)
+-				break;
+-			if ((status & STATUS_VBUS_OK) && !f->vbus_vote) {
+-				dev_warn(&f->client->dev, "sink attached but VBUS present\n");
+-				return 0;
+-			}
+-			host = true;
+-			break;
+-		case TYPE_SRC:
+-			break;
+-		default:
+-			/* Accessories are unsupported. Never start sourcing here. */
+-			if (f->sink_only)
+-				break;
+-			return f->vbus_vote ? -EPROTO : 0;
+-		}
+ 	}
+ 
+-	ret = fusb301_set_vbus(f, host);
++	/* Fixed-SNK/no-boost: never infer HOST or source VBUS from TYPE. */
++	ret = fusb301_set_vbus(f, false);
+ 	if (ret)
+ 		return ret;
+-	return fusb301_set_role(f, host ? USB_ROLE_HOST : USB_ROLE_DEVICE);
++	return fusb301_set_role(f, USB_ROLE_DEVICE);
+ }
+ 
+ static int fusb301_reconcile(struct fusb301 *f, bool initial)
+ {
+-	int ret;
++	int ret, events = 0;
+ 
+ 	lockdep_assert_held(&f->lock);
+ 	if (f->stopping)
+@@ -246,7 +405,16 @@
+ 	if (f->faulted)
+ 		return 0;
+ 	if (ret >= 0) {
+-		if (!initial && !(ret & (INT_ATTACH | INT_DETACH)))
++		events = ret;
++		if (f->powered_state == FUSB301_POWERED_REQUESTED_UNCONFIRMED &&
++		    (events & (INT_ATTACH | INT_DETACH))) {
++			ret = fusb301_powered_request_device_locked(f,
++								    "attach/detach");
++			if (ret)
++				goto fault;
++		}
++		if (!initial && !(events & (INT_ATTACH | INT_DETACH)) &&
++		    f->powered_state != FUSB301_POWERED_REQUESTED_UNCONFIRMED)
+ 			return 0;
+ 		ret = fusb301_update(f);
+ 	}
+@@ -256,6 +424,7 @@
+ 	if (initial && !f->vbus_vote && !f->faulted)
+ 		return ret;
+ 
++fault:
+ 	/*
+ 	 * I2C or role fault: latch and quiesce once. Never retry a failed
+ 	 * regulator transaction from the event path or fabricate a vote.
+@@ -277,12 +446,149 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static ssize_t powered_host_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct fusb301 *f = dev_get_drvdata(dev);
++	const char *state;
++	int ret;
++
++	(void)attr;
++	if (!f)
++		return -ENODEV;
++	if (f->powered_host_conflict)
++		return -EIO;
++	if (!f->allow_powered_host)
++		return -ENODEV;
++
++	mutex_lock(&f->lock);
++	if (f->stopping) {
++		state = "off";
++	} else if (f->faulted || fusb301_boot_fault ||
++		   usb_role_switch_fault_latched(f->role_sw)) {
++		if (f->powered_state ==
++		    FUSB301_POWERED_REQUESTED_UNCONFIRMED)
++			fusb301_powered_request_device_locked(f, "status fault");
++		state = "fault";
++	} else if (f->powered_state ==
++		   FUSB301_POWERED_REQUESTED_UNCONFIRMED) {
++		ret = fusb301_powered_validate_once(f);
++		if (!ret) {
++			state = "requested_unconfirmed";
++		} else if (ret == -EAGAIN) {
++			ret = fusb301_powered_request_device_locked(f,
++								    "status invalid");
++			state = ret ? "revoke_unconfirmed" : "off";
++		} else {
++			fusb301_mark_fault(f);
++			fusb301_quiesce(f, "status", false);
++			state = "fault";
++		}
++	} else if (f->powered_state ==
++		   FUSB301_POWERED_REVOKE_UNCONFIRMED) {
++		state = "revoke_unconfirmed";
++	} else {
++		state = "off";
++	}
++	mutex_unlock(&f->lock);
++
++	return sysfs_emit(buf, "%s\n", state);
++}
++
++static ssize_t powered_host_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct fusb301 *f = dev_get_drvdata(dev);
++	bool was_requested;
++	size_t len = count;
++	int ret, revoke_ret;
++
++	(void)attr;
++	if (!f)
++		return -ENODEV;
++	if (f->powered_host_conflict)
++		return -EIO;
++	if (!f->allow_powered_host)
++		return -ENODEV;
++	if (len == 2 && buf[1] == '\n')
++		len--;
++	if (len != 1 || (buf[0] != '0' && buf[0] != '1'))
++		return -EINVAL;
++
++	mutex_lock(&f->lock);
++	if (buf[0] == '0') {
++		ret = fusb301_powered_request_device_locked(f, "user");
++		mutex_unlock(&f->lock);
++		return ret ? ret : count;
++	}
++
++	ret = fusb301_powered_host_blocked(f);
++	if (ret) {
++		if (f->powered_state ==
++		    FUSB301_POWERED_REQUESTED_UNCONFIRMED &&
++		    ret != -ESHUTDOWN) {
++			revoke_ret = fusb301_powered_request_device_locked(
++				f, "user blocked");
++			if (revoke_ret)
++				ret = revoke_ret;
++		}
++		goto out;
++	}
++	if (f->powered_state ==
++	    FUSB301_POWERED_REVOKE_UNCONFIRMED) {
++		ret = -EBUSY;
++		goto out;
++	}
++
++	was_requested = f->powered_state ==
++			FUSB301_POWERED_REQUESTED_UNCONFIRMED;
++	ret = fusb301_powered_validate_stable(f);
++	if (ret) {
++		if (was_requested) {
++			if (ret == -EAGAIN) {
++				revoke_ret =
++					fusb301_powered_request_device_locked(
++						f, "user revalidate");
++			} else {
++				fusb301_mark_fault(f);
++				fusb301_quiesce(f, "user revalidate", false);
++				revoke_ret = 0;
++			}
++			if (revoke_ret)
++				ret = revoke_ret;
++		}
++		goto out;
++	}
++
++	ret = fusb301_powered_host_blocked(f);
++	if (ret) {
++		if (was_requested) {
++			revoke_ret = fusb301_powered_request_device_locked(
++				f, "user recheck");
++			if (revoke_ret)
++				ret = revoke_ret;
++		}
++		goto out;
++	}
++	if (!was_requested) {
++		ret = fusb301_powered_request_host_locked(f);
++		if (ret)
++			goto out;
++	}
++out:
++	mutex_unlock(&f->lock);
++	return ret ? ret : count;
++}
++
++static DEVICE_ATTR(powered_host, 0600, powered_host_show, powered_host_store);
++
+ static int fusb301_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+ 	struct fusb301 *f;
+ 	int id, mode, ctl, ret;
+-	bool dt_sink_only;
++	bool dt_sink_only, dt_allow_powered_host;
+ 
+ 	f = devm_kzalloc(dev, sizeof(*f), GFP_KERNEL);
+ 	if (!f)
+@@ -290,9 +596,23 @@
+ 	f->client = client;
+ 	dt_sink_only = dev->of_node &&
+ 		       of_property_read_bool(dev->of_node, "fcs,sink-only");
++	dt_allow_powered_host = dev->of_node &&
++				of_property_read_bool(dev->of_node,
++						      "fcs,allow-powered-host");
+ 	f->sink_only = sink_only || dt_sink_only;
++	f->powered_host_conflict = dt_sink_only && dt_allow_powered_host;
++	f->allow_powered_host = dt_allow_powered_host &&
++				!f->powered_host_conflict;
++	f->powered_state = FUSB301_POWERED_OFF;
+ 	dev_info(dev, "FUSB301 sink_only policy active=%d (module=%d dt=%d)\n",
+ 		 f->sink_only, sink_only, dt_sink_only);
++	dev_info(dev,
++		 "FUSB301 powered_host policy attr=%d conflict=%d (module_sink_only=%d dt_allow=%d dt_sink_only=%d)\n",
++		 f->allow_powered_host, f->powered_host_conflict, sink_only,
++		 dt_allow_powered_host, dt_sink_only);
++	if (f->powered_host_conflict)
++		dev_warn(dev,
++			 "FUSB301 powered_host conflict: fcs,sink-only wins; fail-closed, no attr/HOST\n");
+ 	mutex_init(&f->lock);
+ 	f->role = USB_ROLE_NONE;
+ 	/* A new binding never clears a boot-scoped port fault. */
+@@ -332,20 +652,13 @@
+ 	      fusb301_write(f, REG_MASK, 0);
+ 	if (ret)
+ 		goto err;
+-	if (f->sink_only) {
+-		/*
+-		 * Sink-only: never program DRP. Preserve an already SNK-only
+-		 * controller; otherwise select SNK and enable error recovery in
+-		 * the same write order as the default reprogramming path.
+-		 */
+-		if (mode != MODE_SNK) {
+-			ret = fusb301_write(f, REG_MODES, MODE_SNK) ?:
+-			      fusb301_write(f, REG_MANUAL, MANUAL_ERR_REC);
+-			if (ret)
+-				goto err;
+-		}
+-	} else if (!(mode & (MODE_DRP | MODE_DRP_ACC))) {
+-		ret = fusb301_write(f, REG_MODES, MODE_DRP) ?:
++	/*
++	 * This candidate is fixed-SNK/no-boost for every binding. Preserve an
++	 * already exact SNK-only mode; otherwise select SNK and enable error
++	 * recovery. Never write SRC/DRP, regardless of DT or module policy.
++	 */
++	if (mode != MODE_SNK) {
++		ret = fusb301_write(f, REG_MODES, MODE_SNK) ?:
+ 		      fusb301_write(f, REG_MANUAL, MANUAL_ERR_REC);
+ 		if (ret)
+ 			goto err;
+@@ -376,6 +689,20 @@
+ 		i2c_set_clientdata(client, NULL);
+ 		goto err;
+ 	}
++	if (f->allow_powered_host) {
++		ret = sysfs_create_file(&dev->kobj,
++					&dev_attr_powered_host.attr);
++		if (ret) {
++			mutex_lock(&f->lock);
++			f->stopping = true;
++			mutex_unlock(&f->lock);
++			devm_free_irq(dev, client->irq, f);
++			i2c_set_clientdata(client, NULL);
++			fusb301_quiesce(f, "probe sysfs", true);
++			goto err;
++		}
++		f->powered_host_attr = true;
++	}
+ 	return 0;
+ err:
+ 	usb_role_switch_put(f->role_sw);
+@@ -389,6 +716,11 @@
+ 	mutex_lock(&f->lock);
+ 	f->stopping = true;
+ 	mutex_unlock(&f->lock);
++	if (f->powered_host_attr) {
++		sysfs_remove_file(&client->dev.kobj,
++				  &dev_attr_powered_host.attr);
++		f->powered_host_attr = false;
++	}
+ 	/* Wait for the thread outside its mutex, before dropping resources. */
+ 	devm_free_irq(&client->dev, client->irq, f);
+ 	/*

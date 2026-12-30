@@ -14,7 +14,7 @@ export KBUILD_BUILD_USER=bullhead KBUILD_BUILD_HOST=build
 export KBUILD_BUILD_VERSION=1
 MAKE="make -C $KSRC O=$KOUT -j$(nproc)"
 
-# kernel.org 6.12.112 + patches/0001-0038, regenerated each build.
+# kernel.org 6.12.112 + patches/0001-0058 (+ local patches/diag/*.patch if present), regenerated each build.
 "$TOP/scripts/prepare-kernel.sh"
 
 # The bullhead board DTS are already in the tree: prepare-kernel.sh copies
